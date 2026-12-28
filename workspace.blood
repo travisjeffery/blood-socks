@@ -1,0 +1,7 @@
+/// `blood-socks` workspace: pure Sans-I/O SOCKS5 (RFC 1928 / RFC 1929), HAProxy PROXY Protocol
+/// v1/v2, and HTTP CONNECT wire codec and state machines (`socks`), TCP/UDP network adapter
+/// (`socks.net`), and runnable loopback examples (`socks_examples`).
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "pkg/net", "examples"]
+}

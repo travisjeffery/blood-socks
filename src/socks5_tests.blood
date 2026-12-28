@@ -1,0 +1,427 @@
+/// Comprehensive unit tests and RFC 1928 / RFC 1929 wire vectors for `socks` types and codecs.
+namespace socks
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let limit: u64 = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        if hb[i..(i + nlen)].eq(nb) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn repeat_ascii(ch: u8, count: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        buf.push_byte(ch)
+    }
+    buf.to_str() ?? ""
+}
+
+test "socks5 types: TargetAddr construction, parsing, formatting, and domain validation" {
+    let v4: TargetAddr = TargetAddr.ipv4(192u8, 0u8, 2u8, 10u8)
+    assert v4.atyp() == ATYP_IPV4
+    assert v4.wire_len() == 5u64
+    assert v4.text() == "192.0.2.10"
+
+    let parsed_v4: TargetAddr = TargetAddr.parse("192.0.2.10")?
+    assert parsed_v4 == v4
+
+    let v6_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let v6: TargetAddr = TargetAddr.from_ipv6(v6_ip)
+    assert v6.atyp() == ATYP_IPV6
+    assert v6.wire_len() == 17u64
+    assert v6.text() == "2001:db8::1"
+    assert TargetAddr.parse("2001:db8::1")? == v6
+
+    let dom: TargetAddr = TargetAddr.domain("api.example.com")?
+    assert dom.atyp() == ATYP_DOMAIN
+    assert dom.wire_len() == 17u64
+    assert dom.text() == "api.example.com"
+    assert TargetAddr.parse("api.example.com")? == dom
+
+    // Target authority formatting and SocketAddr conversions
+    let t_v4: Target = Target.new(move v4, 8080u16)
+    assert t_v4.authority() == "192.0.2.10:8080"
+    assert t_v4.to_socket_addr() is .Some(_)
+    let sa: std.sys.SocketAddr = std.sys.SocketAddr.localhost(1080u16)
+    assert Target.from_socket_addr(sa).to_socket_addr() == .Some(sa)
+
+    let t_v6: Target = Target.new(move v6, 443u16)
+    assert t_v6.authority() == "[2001:db8::1]:443"
+    assert t_v6.to_socket_addr() is .Some(_)
+
+    let t_dom: Target = Target.new(move dom, 443u16)
+    assert t_dom.authority() == "api.example.com:443"
+    assert t_dom.to_socket_addr() is .None
+
+    let unspec: Target = Target.unspecified_v4()
+    assert unspec.authority() == "0.0.0.0:0"
+
+    // Domain boundary lengths: 1 byte and 255 bytes valid; 0 and 256 rejected
+    let d1: TargetAddr = TargetAddr.domain("a")?
+    assert d1.wire_len() == 3u64
+    let d255_name: str = repeat_ascii('a', 255u64)
+    let d255: TargetAddr = TargetAddr.domain(d255_name)?
+    assert d255.wire_len() == 257u64
+
+    let bad_domains: Vec<str> = [
+        "",
+        repeat_ascii('x', 256u64),
+        "bad host",
+        "bad\thost",
+        "bad\r\nhost",
+        "bad\0host",
+        "host:443",
+        "host/path",
+        "user@host",
+        "host?q=1",
+        "host#frag",
+        "[host]",
+        "host\\name",
+    ]
+    for bad in bad_domains {
+        let res: Result<TargetAddr, Error> = try { .Ok(TargetAddr.domain(bad)?) } catch { e => .Err(e) }
+        assert res is .Err(.InvalidDomain(_))
+    }
+}
+
+test "socks5 types: AuthMethod, Command, and all 9 ReplyCode byte mappings" {
+    assert AuthMethod.NoAuth.to_byte() == 0x00u8
+    assert AuthMethod.GssApi.to_byte() == 0x01u8
+    assert AuthMethod.UsernamePassword.to_byte() == 0x02u8
+    assert AuthMethod.NoAcceptable.to_byte() == 0xFFu8
+    assert AuthMethod.Other(0x80u8).to_byte() == 0x80u8
+
+    assert AuthMethod.from_byte(0x00u8) == .NoAuth
+    assert AuthMethod.from_byte(0x01u8) == .GssApi
+    assert AuthMethod.from_byte(0x02u8) == .UsernamePassword
+    assert AuthMethod.from_byte(0xFFu8) == .NoAcceptable
+    assert AuthMethod.from_byte(0x80u8) == .Other(0x80u8)
+
+    assert Command.from_byte(Command.Connect.to_byte())? == .Connect
+    assert Command.from_byte(Command.Bind.to_byte())? == .Bind
+    assert Command.from_byte(Command.UdpAssociate.to_byte())? == .UdpAssociate
+    let bad_cmd: Result<Command, Error> = try { .Ok(Command.from_byte(0x04u8)?) } catch { e => .Err(e) }
+    assert bad_cmd == .Err(.InvalidCommand(0x04u8))
+
+    let codes: Vec<(ReplyCode, u8)> = [
+        (.Succeeded, 0x00u8),
+        (.GeneralFailure, 0x01u8),
+        (.NotAllowed, 0x02u8),
+        (.NetworkUnreachable, 0x03u8),
+        (.HostUnreachable, 0x04u8),
+        (.ConnectionRefused, 0x05u8),
+        (.TtlExpired, 0x06u8),
+        (.CommandNotSupported, 0x07u8),
+        (.AddressTypeNotSupported, 0x08u8),
+    ]
+    for (code, wire) in codes {
+        assert code.to_byte() == wire
+        assert ReplyCode.from_byte(wire)? == code
+        assert code.is_ok() == (wire == 0x00u8)
+    }
+    let bad_rep: Result<ReplyCode, Error> = try { .Ok(ReplyCode.from_byte(0x09u8)?) } catch { e => .Err(e) }
+    assert bad_rep == .Err(.InvalidReplyCode(0x09u8))
+}
+
+test "socks5 security: constant-time credential verification and Show password redaction" {
+    let creds: UserPassRequest = UserPassRequest.new("alice", "ultra-secret-password-99")?
+    assert verify_credentials(creds, "alice", "ultra-secret-password-99")
+    assert !verify_credentials(creds, "alice", "wrong-password")
+    assert !verify_credentials(creds, "bob", "ultra-secret-password-99")
+    assert constant_time_eq(b"abc", b"abc")
+    assert !constant_time_eq(b"abc", b"abd")
+    assert !constant_time_eq(b"abc", b"ab")
+
+    let shown_req: str = std.text.show(creds)
+    assert str_contains(shown_req, "alice")
+    assert str_contains(shown_req, "<REDACTED>")
+    assert !str_contains(shown_req, "ultra-secret-password-99")
+
+    let auth: ClientAuth = .UsernamePassword {
+        username: "alice",
+        password: "another-secret-value",
+        allow_no_auth: true,
+    }
+    let shown_auth: str = std.text.show(auth)
+    assert str_contains(shown_auth, "alice")
+    assert str_contains(shown_auth, "<REDACTED>")
+    assert !str_contains(shown_auth, "another-secret-value")
+}
+
+test "rfc1928 §3: client greeting and server selection exact wire vectors and streaming" {
+    let greeting: ClientGreeting = ClientGreeting { methods: [.NoAuth, .UsernamePassword] }
+    assert greeting.contains(.NoAuth)
+    assert greeting.contains(.UsernamePassword)
+    assert !greeting.contains(.GssApi)
+
+    let wire: Vec<u8> = encode_client_greeting(greeting)?
+    let expected: [u8; 4] = [0x05u8, 0x02u8, 0x00u8, 0x02u8]
+    assert wire.view_of().eq(expected)
+
+    // Incremental prefix checks
+    let raw: [u8] = wire.view_of()
+    for i in 0u64..raw.len() {
+        assert decode_client_greeting(raw[0u64..i])? is .Incomplete(_)
+    }
+    // Trailing bytes preserved
+    let with_tail: Vec<u8> = [0x05u8, 0x02u8, 0x00u8, 0x02u8, 0x99u8, 0xAAu8]
+    match decode_client_greeting(with_tail.view_of())? {
+        .Complete(dec, consumed) => {
+            assert dec == greeting
+            assert consumed == 4u64
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // Invalid greeting cases
+    let bad_ver: Result<DecodeStatus<ClientGreeting>, Error> = try {
+        .Ok(decode_client_greeting([0x04u8, 0x01u8, 0x00u8])?)
+    } catch { e => .Err(e) }
+    assert bad_ver == .Err(.InvalidVersion(0x04u8))
+
+    let zero_methods: Result<DecodeStatus<ClientGreeting>, Error> = try {
+        .Ok(decode_client_greeting([0x05u8, 0x00u8])?)
+    } catch { e => .Err(e) }
+    assert zero_methods is .Err(.InvalidMethodList(_))
+
+    let offers_ff: Result<DecodeStatus<ClientGreeting>, Error> = try {
+        .Ok(decode_client_greeting([0x05u8, 0x01u8, 0xFFu8])?)
+    } catch { e => .Err(e) }
+    assert offers_ff is .Err(.InvalidMethodList(_))
+
+    let enc_empty: Result<Vec<u8>, Error> = try {
+        .Ok(encode_client_greeting(ClientGreeting { methods: [] })?)
+    } catch { e => .Err(e) }
+    assert enc_empty is .Err(.InvalidMethodList(_))
+
+    let enc_ff: Result<Vec<u8>, Error> = try {
+        .Ok(encode_client_greeting(ClientGreeting { methods: [.NoAcceptable] })?)
+    } catch { e => .Err(e) }
+    assert enc_ff is .Err(.InvalidMethodList(_))
+
+    // Server selection vectors
+    let sel_wire: Vec<u8> = encode_server_selection(ServerSelection { method: .UsernamePassword })
+    assert sel_wire.view_of().eq([0x05u8, 0x02u8])
+    assert decode_server_selection([])? == .Incomplete(2u64)
+    assert decode_server_selection([0x05u8])? == .Incomplete(1u64)
+    assert decode_server_selection([0x05u8, 0xFFu8, 0x42u8])? == .Complete(ServerSelection { method: .NoAcceptable }, 2u64)
+    let bad_sel: Result<DecodeStatus<ServerSelection>, Error> = try {
+        .Ok(decode_server_selection([0x04u8])?)
+    } catch { e => .Err(e) }
+    assert bad_sel == .Err(.InvalidVersion(0x04u8))
+}
+
+test "rfc1929: username/password subnegotiation wire vectors, boundaries, and rejections" {
+    let req: UserPassRequest = UserPassRequest.new("alice", "secret")?
+    let wire: Vec<u8> = encode_user_pass_request(req)?
+    let expected: [u8; 14] = [
+        0x01u8,
+        0x05u8, 'a', 'l', 'i', 'c', 'e',
+        0x06u8, 's', 'e', 'c', 'r', 'e', 't',
+    ]
+    assert wire.view_of().eq(expected)
+
+    let raw: [u8] = wire.view_of()
+    for i in 0u64..raw.len() {
+        assert decode_user_pass_request(raw[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_user_pass_request(raw)? == .Complete(req, 14u64)
+
+    // 255-byte username & password boundary
+    let max_u: str = repeat_ascii('u', 255u64)
+    let max_p: str = repeat_ascii('p', 255u64)
+    let max_req: UserPassRequest = UserPassRequest.new(max_u, max_p)?
+    let max_wire: Vec<u8> = encode_user_pass_request(max_req)?
+    assert max_wire.len() == 513u64
+    assert decode_user_pass_request(max_wire.view_of())? == .Complete(max_req, 513u64)
+
+    // Rejections: bad version, empty user/pass, >255, invalid UTF-8
+    let bad_v: Result<DecodeStatus<UserPassRequest>, Error> = try {
+        .Ok(decode_user_pass_request([0x02u8, 0x01u8, 'a', 0x01u8, 'b'])?)
+    } catch { e => .Err(e) }
+    assert bad_v == .Err(.InvalidAuthVersion(0x02u8))
+
+    let bad_u0: Result<DecodeStatus<UserPassRequest>, Error> = try {
+        .Ok(decode_user_pass_request([0x01u8, 0x00u8, 0x01u8, 'b'])?)
+    } catch { e => .Err(e) }
+    assert bad_u0 is .Err(.InvalidCredentials(_))
+
+    let bad_p0: Result<DecodeStatus<UserPassRequest>, Error> = try {
+        .Ok(decode_user_pass_request([0x01u8, 0x01u8, 'a', 0x00u8])?)
+    } catch { e => .Err(e) }
+    assert bad_p0 is .Err(.InvalidCredentials(_))
+
+    let bad_utf8: Result<DecodeStatus<UserPassRequest>, Error> = try {
+        .Ok(decode_user_pass_request([0x01u8, 0x02u8, 0xFFu8, 0xFEu8, 0x01u8, 'b'])?)
+    } catch { e => .Err(e) }
+    assert bad_utf8 is .Err(.InvalidCredentials(_))
+
+    let too_long: Result<UserPassRequest, Error> = try {
+        .Ok(UserPassRequest.new(repeat_ascii('u', 256u64), "ok")?)
+    } catch { e => .Err(e) }
+    assert too_long is .Err(.InvalidCredentials(_))
+
+    // Reply vectors
+    assert encode_user_pass_reply(UserPassReply.succeeded()).view_of().eq([0x01u8, 0x00u8])
+    assert UserPassReply.succeeded().is_ok()
+    assert encode_user_pass_reply(UserPassReply.failed(0u8)).view_of().eq([0x01u8, 0x01u8])
+    assert !UserPassReply.failed(0x05u8).is_ok()
+    assert decode_user_pass_reply([])? == .Incomplete(2u64)
+    assert decode_user_pass_reply([0x01u8])? == .Incomplete(1u64)
+    assert decode_user_pass_reply([0x01u8, 0x00u8, 0xFFu8])? == .Complete(UserPassReply.succeeded(), 2u64)
+    let bad_rep_v: Result<DecodeStatus<UserPassReply>, Error> = try {
+        .Ok(decode_user_pass_reply([0x05u8, 0x00u8])?)
+    } catch { e => .Err(e) }
+    assert bad_rep_v == .Err(.InvalidAuthVersion(0x05u8))
+}
+
+test "rfc1928 §4 & §6: request and reply wire vectors across IPv4, IPv6, and Domain" {
+    // CONNECT 192.0.2.1:80
+    let req_v4: Request = Request {
+        command: .Connect,
+        target: Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 1u8), 80u16),
+    }
+    let wire_v4: Vec<u8> = encode_request(req_v4)?
+    assert wire_v4.view_of().eq([0x05u8, 0x01u8, 0x00u8, 0x01u8, 192u8, 0u8, 2u8, 1u8, 0x00u8, 0x50u8])
+    for i in 0u64..wire_v4.len() {
+        assert decode_request(wire_v4.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_request(wire_v4.view_of())? == .Complete(req_v4, 10u64)
+
+    // BIND [2001:db8::1]:443
+    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let req_v6: Request = Request {
+        command: .Bind,
+        target: Target.new(TargetAddr.from_ipv6(v6), 443u16),
+    }
+    let wire_v6: Vec<u8> = encode_request(req_v6)?
+    assert wire_v6.len() == 22u64
+    assert wire_v6[0] == 0x05u8
+    assert wire_v6[1] == 0x02u8
+    assert wire_v6[2] == 0x00u8
+    assert wire_v6[3] == 0x04u8
+    assert wire_v6[20] == 0x01u8
+    assert wire_v6[21] == 0xBBu8
+    for i in 0u64..wire_v6.len() {
+        assert decode_request(wire_v6.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_request(wire_v6.view_of())? == .Complete(req_v6, 22u64)
+
+    // UDP ASSOCIATE example.com:53
+    let req_dom: Request = Request {
+        command: .UdpAssociate,
+        target: Target.new(TargetAddr.domain("example.com")?, 53u16),
+    }
+    let wire_dom: Vec<u8> = encode_request(req_dom)?
+    assert wire_dom.len() == 18u64
+    assert wire_dom[3] == 0x03u8
+    assert wire_dom[4] == 11u8
+    for i in 0u64..wire_dom.len() {
+        assert decode_request(wire_dom.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_request(wire_dom.view_of())? == .Complete(req_dom, 18u64)
+
+    // Reply succeeded + error
+    let rep_ok: Reply = Reply.succeeded(Target.new(TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 1080u16))
+    let rep_wire: Vec<u8> = encode_reply(rep_ok)?
+    assert rep_wire.view_of().eq([0x05u8, 0x00u8, 0x00u8, 0x01u8, 127u8, 0u8, 0u8, 1u8, 0x04u8, 0x38u8])
+    for i in 0u64..rep_wire.len() {
+        assert decode_reply(rep_wire.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_reply(rep_wire.view_of())? == .Complete(rep_ok, 10u64)
+
+    let rep_err: Reply = Reply.error(.HostUnreachable)
+    let rep_err_wire: Vec<u8> = encode_reply(rep_err)?
+    assert rep_err_wire.view_of().eq([0x05u8, 0x04u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert decode_reply(rep_err_wire.view_of())? == .Complete(rep_err, 10u64)
+
+    // Rejections: non-zero RSV, invalid ATYP, zero-length domain, invalid UTF-8 domain
+    let bad_rsv: Result<DecodeStatus<Request>, Error> = try {
+        .Ok(decode_request([0x05u8, 0x01u8, 0x01u8, 0x01u8, 1u8, 2u8, 3u8, 4u8, 0u8, 80u8])?)
+    } catch { e => .Err(e) }
+    assert bad_rsv == .Err(.InvalidReserved(1u16))
+
+    let bad_atyp: Result<DecodeStatus<Reply>, Error> = try {
+        .Ok(decode_reply([0x05u8, 0x00u8, 0x00u8, 0x02u8, 0u8, 0u8, 0u8, 0u8])?)
+    } catch { e => .Err(e) }
+    assert bad_atyp == .Err(.InvalidAddressType(0x02u8))
+
+    let zero_dom: Result<DecodeStatus<Request>, Error> = try {
+        .Ok(decode_request([0x05u8, 0x01u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x50u8])?)
+    } catch { e => .Err(e) }
+    assert zero_dom is .Err(.InvalidDomain(_))
+
+    let bad_utf8_dom: Result<DecodeStatus<Request>, Error> = try {
+        .Ok(decode_request([0x05u8, 0x01u8, 0x00u8, 0x03u8, 0x02u8, 0xFFu8, 0xFEu8, 0x00u8, 0x50u8])?)
+    } catch { e => .Err(e) }
+    assert bad_utf8_dom is .Err(.InvalidDomain(_))
+}
+
+test "rfc1928 §7: UDP relay header and packet encoding, decoding, fragmentation, and rejections" {
+    let payload: Vec<u8> = b"dns-query-payload"
+    let pkt: UdpPacket = UdpPacket {
+        frag: 0x00u8,
+        target: Target.new(TargetAddr.ipv4(8u8, 8u8, 8u8, 8u8), 53u16),
+        payload: payload.clone(),
+    }
+    let wire: Vec<u8> = encode_udp_packet(pkt)?
+    // Header: RSV(0,0), FRAG(0), ATYP(1), 8.8.8.8, port 53 (0x00, 0x35) = 10 bytes
+    assert wire.len() == 10u64 + payload.len()
+    assert wire.view_of()[0u64..10u64].eq([0x00u8, 0x00u8, 0x00u8, 0x01u8, 8u8, 8u8, 8u8, 8u8, 0x00u8, 0x35u8])
+
+    // Header-only streaming decode slices payload zero-copy
+    for i in 0u64..10u64 {
+        assert decode_udp_header(wire.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    match decode_udp_header(wire.view_of())? {
+        .Complete(hdr, consumed) => {
+            assert !hdr.is_fragmented()
+            assert hdr.target == pkt.target
+            assert consumed == 10u64
+            assert wire.view_of()[consumed..wire.len()].eq(b"dns-query-payload")
+        }
+        .Incomplete(_) => assert false,
+    }
+    assert decode_udp_packet(wire.view_of())? == pkt
+
+    // Fragmented domain packet with empty payload
+    let frag_hdr: UdpHeader = UdpHeader {
+        frag: 0x81u8,
+        target: Target.new(TargetAddr.domain("dns.google")?, 53u16),
+    }
+    assert frag_hdr.is_fragmented()
+    let hdr_wire: Vec<u8> = encode_udp_header(frag_hdr)?
+    let dec_empty: UdpPacket = decode_udp_packet(hdr_wire.view_of())?
+    assert dec_empty.frag == 0x81u8
+    assert dec_empty.target == frag_hdr.target
+    assert dec_empty.payload.len() == 0u64
+
+    // Rejections: non-zero RSV bytes and truncated datagram
+    let bad_rsv_hi: Result<DecodeStatus<UdpHeader>, Error> = try {
+        .Ok(decode_udp_header([0x01u8])?)
+    } catch { e => .Err(e) }
+    assert bad_rsv_hi == .Err(.InvalidReserved(0x0100u16))
+
+    let bad_rsv_lo: Result<DecodeStatus<UdpHeader>, Error> = try {
+        .Ok(decode_udp_header([0x00u8, 0x02u8, 0x00u8, 0x01u8, 1u8, 2u8, 3u8, 4u8, 0u8, 53u8])?)
+    } catch { e => .Err(e) }
+    assert bad_rsv_lo == .Err(.InvalidReserved(0x0002u16))
+
+    let trunc: Result<UdpPacket, Error> = try {
+        .Ok(decode_udp_packet([0x00u8, 0x00u8, 0x00u8, 0x01u8, 1u8, 2u8])?)
+    } catch { e => .Err(e) }
+    assert trunc is .Err(.InvalidUdpPacket(_))
+}

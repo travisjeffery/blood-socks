@@ -1,0 +1,82 @@
+/// Compile-and-run tests for `socks_examples` and all README usage examples.
+namespace socks_examples
+
+test "examples: main loopback demonstration runs cleanly end to end" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            main()?
+            let out: str = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert out.contains("[socks5]")
+            assert out.contains("hello-over-socks5")
+            assert out.contains("[proxy-v2]")
+            assert out.contains("authority=edge.example.com")
+            assert out.contains("[connect]")
+            assert out.contains("hello-over-http-connect")
+            assert out.contains("All blood-socks demonstrations completed cleanly.")
+        }
+    }
+}
+
+test "README example: pure Sans-I/O SOCKS5 handshake with RFC 1929 auth" {
+    let target: socks.Target = socks.Target.new(socks.TargetAddr.domain("api.example.com")?, 443u16)
+    let client: socks.Socks5ClientHandshake = socks.Socks5ClientHandshake.new(
+        .Connect,
+        target.clone(),
+        .UsernamePassword { username: "alice", password: "secret" },
+    )?
+    let server: socks.Socks5ServerHandshake = socks.Socks5ServerHandshake.new(.RequireUsernamePassword)
+
+    assert server.feed(client.drain_tx().view_of())? == .SendReady
+    assert client.feed(server.drain_tx().view_of())? == .SendReady
+    match server.feed(client.drain_tx().view_of())? {
+        .Authenticate(creds) => {
+            assert socks.verify_credentials(creds, "alice", "secret")
+            server.accept_auth()?
+        }
+        _ => assert false,
+    }
+    assert client.feed(server.drain_tx().view_of())? == .SendReady
+    match server.feed(client.drain_tx().view_of())? {
+        .RequestReady(req) => {
+            assert req.target == target
+            server.accept_request(socks.Target.new(socks.TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 1080u16))?
+        }
+        _ => assert false,
+    }
+    assert client.feed(server.drain_tx().view_of())? is .Established(_)
+}
+
+test "README example: pure Sans-I/O HAProxy PROXY Protocol v1/v2 with CRC32C" {
+    let header: socks.proxy_proto.Header = socks.proxy_proto.Header.v2_ipv4(
+        .Stream,
+        std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 42u8]),
+        std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 10u8]),
+        54321u16,
+        443u16,
+        [.Authority("edge.example.com"), .Alpn(b"h2")],
+    )
+    let wire: Vec<u8> = socks.proxy_proto.encode_v2_with_crc32c(header)?
+    match socks.proxy_proto.decode(wire.view_of())? {
+        .Complete(decoded, consumed) => {
+            assert consumed == wire.len()
+            assert decoded.authority() == .Some("edge.example.com")
+            assert decoded.crc32c_value() is .Some(_)
+        }
+        .Incomplete(_) => assert false,
+    }
+}
+
+test "README example: pure Sans-I/O HTTP CONNECT request and response" {
+    let req: socks.http_connect.ConnectRequest = socks.http_connect.ConnectRequest {
+        target: socks.Target.new(socks.TargetAddr.domain("db.internal")?, 5432u16),
+        auth: .Some(socks.http_connect.BasicAuth { username: "ops", password: "top:secret" }),
+    }
+    let req_wire: Vec<u8> = socks.http_connect.encode_request(req)?
+    assert socks.http_connect.decode_request(req_wire.view_of())? == .Complete(req, req_wire.len())
+
+    let ok_wire: Vec<u8> = socks.http_connect.encode_response(socks.http_connect.ConnectResponse.ok())?
+    match socks.http_connect.decode_response(ok_wire.view_of())? {
+        .Complete(resp, _) => assert resp.is_success(),
+        .Incomplete(_) => assert false,
+    }
+}

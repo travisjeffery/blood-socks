@@ -1,0 +1,546 @@
+/// Pure Sans-I/O SOCKS5 client and server handshake state machines (`caps: []`).
+///
+/// Both state machines buffer partial TCP reads incrementally (never failing spuriously on 1-byte
+/// chunks), queue outbound protocol frames into an internal transmit buffer drained via
+/// `drain_tx()`, and preserve any trailing application bytes already coalesced behind the final
+/// handshake frame via `take_leftover()`.
+namespace socks
+
+// ---------------------------------------------------------------------------
+// Client Handshake State Machine
+// ---------------------------------------------------------------------------
+
+/// Client authentication configuration for [[Socks5ClientHandshake]].
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+@derive(Eq)
+pub enum ClientAuth {
+    /// Offer only `NoAuth (0x00)`.
+    NoAuth,
+    /// Offer `UsernamePassword (0x02)` (and also `NoAuth (0x00)` when `allow_no_auth` is `true`).
+    UsernamePassword {
+        /// Client username (`1..=255` UTF-8 bytes).
+        username: str,
+        /// Client password (`1..=255` UTF-8 bytes).
+        password: str,
+        /// When `true`, also advertise `NoAuth` alongside `UsernamePassword`.
+        allow_no_auth: bool = false,
+    },
+}
+
+impl std.Show for ClientAuth {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoAuth => s.push("ClientAuth.NoAuth"),
+            .UsernamePassword { username, password: _, allow_no_auth } => {
+                s.push("ClientAuth.UsernamePassword { username: \"")
+                s.push(username)
+                s.push("\", password: \"<REDACTED>\", allow_no_auth: ")
+                std.Show.show(allow_no_auth, mut s)
+                s.push(" }")
+            }
+        }
+    }
+}
+
+/// Current phase of [[Socks5ClientHandshake]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ClientPhase {
+    /// Waiting to receive the server's 2-byte method selection.
+    AwaitMethodSelection,
+    /// Waiting to receive the server's 2-byte RFC 1929 authentication status reply.
+    AwaitAuthReply,
+    /// Waiting to receive the server's final SOCKS5 command reply.
+    AwaitReply,
+    /// Handshake succeeded; the tunnel is established.
+    Established,
+    /// Handshake terminated with an error.
+    Failed,
+}
+
+/// Outcome returned by [[Socks5ClientHandshake.feed]].
+@derive(Eq, Show)
+pub enum ClientEvent {
+    /// More bytes are needed from the server before the handshake can advance.
+    NeedMore(u64),
+    /// New outbound bytes were queued; call `drain_tx()` and send them to the server.
+    SendReady,
+    /// Handshake completed with [[Reply]]; retrieve any coalesced stream bytes via `take_leftover()`.
+    Established(Reply),
+}
+
+/// Pure Sans-I/O SOCKS5 client handshake state machine (RFC 1928 / RFC 1929).
+///
+/// For `Command.Bind`, `.Established(reply)` delivers RFC 1928 §6's first reply (the server's
+/// bound listening address); after advertising that address to the remote peer, decode the second
+/// reply from the stream with [[decode_reply]] (or `Tunnel.recv_socks5_reply` in `socks.net`).
+pub struct Socks5ClientHandshake {
+    priv phase: ClientPhase,
+    priv command: Command,
+    priv target: Target,
+    priv auth: ClientAuth,
+    priv offered_no_auth: bool,
+    priv offered_user_pass: bool,
+    priv selected: Option<AuthMethod>,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+/// Initializes a [[Socks5ClientHandshake]], validating `target` and `auth` immediately and
+/// queueing the initial [[ClientGreeting]] in the outbound buffer (`drain_tx()`).
+pub fn Socks5ClientHandshake.new(
+    command: Command,
+    move target: Target,
+    move auth: ClientAuth,
+) -> Socks5ClientHandshake fails { Error } {
+    if target.addr is .Domain(host) {
+        validate_domain(host)?
+    }
+    let methods: Vec<AuthMethod> = []
+    let offered_no_auth: bool = false
+    let offered_user_pass: bool = false
+    match auth {
+        .NoAuth => {
+            methods.push(.NoAuth)
+            offered_no_auth = true
+        }
+        .UsernamePassword { username, password, allow_no_auth } => {
+            validate_credentials(username, password)?
+            if allow_no_auth {
+                methods.push(.NoAuth)
+                offered_no_auth = true
+            }
+            methods.push(.UsernamePassword)
+            offered_user_pass = true
+        }
+    }
+    let greeting_bytes: Vec<u8> = encode_client_greeting(ClientGreeting { methods })?
+    let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(move greeting_bytes)
+    Socks5ClientHandshake {
+        phase: .AwaitMethodSelection,
+        command,
+        target,
+        auth,
+        offered_no_auth,
+        offered_user_pass,
+        selected: .None,
+        rx: std.bytes.Bytes.new(),
+        tx,
+    }
+}
+
+/// Returns the current [[ClientPhase]].
+pub fn Socks5ClientHandshake.phase(hs: Socks5ClientHandshake) -> ClientPhase {
+    hs.phase
+}
+
+/// Returns the authentication method selected by the server, once received.
+pub fn Socks5ClientHandshake.selected_method(hs: Socks5ClientHandshake) -> Option<AuthMethod> {
+    hs.selected
+}
+
+/// Returns `true` when queued outbound bytes are waiting to be sent via `drain_tx()`.
+pub fn Socks5ClientHandshake.wants_write(hs: Socks5ClientHandshake) -> bool {
+    hs.tx.len() > 0u64
+}
+
+/// Drains and returns all queued outbound wire bytes to send to the SOCKS5 server.
+pub fn Socks5ClientHandshake.drain_tx(mut hs: Socks5ClientHandshake) -> Vec<u8> {
+    if hs.tx.len() == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.mem.replace(mut hs.tx, std.bytes.Bytes.new())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns a read-only view of any unconsumed bytes buffered after the completed handshake.
+pub fn Socks5ClientHandshake.leftover(hs: Socks5ClientHandshake) -> [u8] {
+    hs.rx.view_of()
+}
+
+/// Drains and returns any trailing application bytes already received past the final SOCKS5 reply.
+pub fn Socks5ClientHandshake.take_leftover(mut hs: Socks5ClientHandshake) -> Vec<u8> {
+    if hs.rx.len() == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.mem.replace(mut hs.rx, std.bytes.Bytes.new())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn client_queue_request(mut hs: Socks5ClientHandshake) fails { Error } {
+    let req: Request = Request {
+        command: hs.command,
+        target: hs.target.clone(),
+    }
+    let wire: Vec<u8> = encode_request(req)?
+    hs.tx.push_bytes(wire.view_of())
+}
+
+/// Feeds an incoming byte chunk from the SOCKS5 server and advances the handshake state machine.
+pub fn Socks5ClientHandshake.feed(mut hs: Socks5ClientHandshake, chunk: [u8]) -> ClientEvent fails { Error } {
+    if hs.phase is .Established {
+        fail Error.InvalidState("client handshake is already established")
+    }
+    if hs.phase is .Failed {
+        fail Error.InvalidState("client handshake has already failed")
+    }
+    if chunk.len() > 0u64 {
+        hs.rx.push_bytes(chunk)
+    }
+    loop {
+        match hs.phase {
+            .AwaitMethodSelection => {
+                let decoded: DecodeStatus<ServerSelection> = try {
+                    decode_server_selection(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(sel, consumed) => {
+                        hs.rx.consume(consumed)
+                        hs.selected = .Some(sel.method)
+                        match sel.method {
+                            .NoAuth if hs.offered_no_auth => {
+                                client_queue_request(mut hs)?
+                                hs.phase = .AwaitReply
+                                continue
+                            }
+                            .UsernamePassword if hs.offered_user_pass => {
+                                match hs.auth {
+                                    .UsernamePassword { username, password, .. } => {
+                                        let auth_wire: Vec<u8> = encode_user_pass_request(UserPassRequest {
+                                            username: username.clone(),
+                                            password: password.clone(),
+                                        })?
+                                        hs.tx.push_bytes(auth_wire.view_of())
+                                        hs.phase = .AwaitAuthReply
+                                        continue
+                                    }
+                                    .NoAuth => {
+                                        hs.phase = .Failed
+                                        fail Error.NoAcceptableMethod
+                                    }
+                                }
+                            }
+                            _ => {
+                                hs.phase = .Failed
+                                fail Error.NoAcceptableMethod
+                            }
+                        }
+                    }
+                }
+            }
+            .AwaitAuthReply => {
+                let decoded: DecodeStatus<UserPassReply> = try {
+                    decode_user_pass_reply(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(rep, consumed) => {
+                        hs.rx.consume(consumed)
+                        if !rep.is_ok() {
+                            hs.phase = .Failed
+                            fail Error.AuthenticationFailed(rep.status)
+                        }
+                        client_queue_request(mut hs)?
+                        hs.phase = .AwaitReply
+                        continue
+                    }
+                }
+            }
+            .AwaitReply => {
+                let decoded: DecodeStatus<Reply> = try {
+                    decode_reply(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(rep, consumed) => {
+                        hs.rx.consume(consumed)
+                        if !rep.code.is_ok() {
+                            hs.phase = .Failed
+                            fail Error.RequestRejected(rep.code)
+                        }
+                        hs.phase = .Established
+                        break .Established(rep)
+                    }
+                }
+            }
+            .Established => fail Error.InvalidState("client handshake is already established"),
+            .Failed => fail Error.InvalidState("client handshake has already failed"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server Handshake State Machine
+// ---------------------------------------------------------------------------
+
+/// Authentication policy enforced by [[Socks5ServerHandshake]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ServerAuthPolicy {
+    /// Accept `NoAuth (0x00)` without authentication.
+    NoAuth,
+    /// Require RFC 1929 `UsernamePassword (0x02)` authentication.
+    RequireUsernamePassword,
+    /// Prefer `UsernamePassword (0x02)` if offered, otherwise accept `NoAuth (0x00)`.
+    PreferUsernamePassword,
+}
+
+/// Current phase of [[Socks5ServerHandshake]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ServerPhase {
+    /// Waiting for the client's method-negotiation greeting.
+    AwaitGreeting,
+    /// Waiting for the client's RFC 1929 username/password request.
+    AwaitAuth,
+    /// Waiting for the caller to accept or reject received credentials.
+    AwaitAuthDecision,
+    /// Waiting for the client's SOCKS5 command request.
+    AwaitRequest,
+    /// Waiting for the caller to accept or reject the received request.
+    AwaitRequestDecision,
+    /// Handshake succeeded; tunnel is established.
+    Established,
+    /// Handshake failed or was rejected.
+    Failed,
+}
+
+/// Outcome returned by [[Socks5ServerHandshake.feed]].
+@derive(Eq, Show)
+pub enum ServerEvent {
+    /// More bytes are needed from the client before the handshake can advance.
+    NeedMore(u64),
+    /// Outbound bytes were queued; call `drain_tx()` and write them to the client.
+    SendReady,
+    /// Client submitted RFC 1929 credentials; caller must invoke `accept_auth()` or `reject_auth()`.
+    Authenticate(UserPassRequest),
+    /// Client sent a SOCKS5 request; caller must invoke `accept_request()` or `reject_request()`.
+    RequestReady(Request),
+}
+
+/// Pure Sans-I/O SOCKS5 server handshake state machine (RFC 1928 / RFC 1929).
+pub struct Socks5ServerHandshake {
+    priv phase: ServerPhase,
+    priv policy: ServerAuthPolicy,
+    priv selected: Option<AuthMethod>,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+/// Initializes a [[Socks5ServerHandshake]] enforcing `policy`.
+pub fn Socks5ServerHandshake.new(policy: ServerAuthPolicy) -> Socks5ServerHandshake {
+    Socks5ServerHandshake {
+        phase: .AwaitGreeting,
+        policy,
+        selected: .None,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+    }
+}
+
+/// Returns the current [[ServerPhase]].
+pub fn Socks5ServerHandshake.phase(hs: Socks5ServerHandshake) -> ServerPhase {
+    hs.phase
+}
+
+/// Returns the authentication method chosen for this client, once negotiated.
+pub fn Socks5ServerHandshake.selected_method(hs: Socks5ServerHandshake) -> Option<AuthMethod> {
+    hs.selected
+}
+
+/// Returns `true` when queued outbound bytes are waiting to be sent via `drain_tx()`.
+pub fn Socks5ServerHandshake.wants_write(hs: Socks5ServerHandshake) -> bool {
+    hs.tx.len() > 0u64
+}
+
+/// Drains and returns all queued outbound wire bytes to send to the SOCKS5 client.
+pub fn Socks5ServerHandshake.drain_tx(mut hs: Socks5ServerHandshake) -> Vec<u8> {
+    if hs.tx.len() == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.mem.replace(mut hs.tx, std.bytes.Bytes.new())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns a read-only view of any unconsumed bytes buffered past the SOCKS5 request.
+pub fn Socks5ServerHandshake.leftover(hs: Socks5ServerHandshake) -> [u8] {
+    hs.rx.view_of()
+}
+
+/// Drains and returns any trailing application bytes already buffered past the SOCKS5 request.
+pub fn Socks5ServerHandshake.take_leftover(mut hs: Socks5ServerHandshake) -> Vec<u8> {
+    if hs.rx.len() == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.mem.replace(mut hs.rx, std.bytes.Bytes.new())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn select_server_method(policy: ServerAuthPolicy, greeting: ClientGreeting) -> AuthMethod {
+    let has_no_auth: bool = greeting.contains(.NoAuth)
+    let has_user_pass: bool = greeting.contains(.UsernamePassword)
+    match policy {
+        .NoAuth => if has_no_auth { .NoAuth } else { .NoAcceptable },
+        .RequireUsernamePassword => if has_user_pass { .UsernamePassword } else { .NoAcceptable },
+        .PreferUsernamePassword => {
+            if has_user_pass {
+                .UsernamePassword
+            } else if has_no_auth {
+                .NoAuth
+            } else {
+                .NoAcceptable
+            }
+        }
+    }
+}
+
+/// Feeds an incoming byte chunk from the SOCKS5 client and advances the server state machine.
+///
+/// When no mutually acceptable authentication method exists, the `0x05 0xFF` rejection frame is
+/// queued into `drain_tx()` before failing with [[Error.NoAcceptableMethod]] so callers can still
+/// flush the RFC 1928 rejection to the client prior to closing the socket.
+pub fn Socks5ServerHandshake.feed(mut hs: Socks5ServerHandshake, chunk: [u8]) -> ServerEvent fails { Error } {
+    match hs.phase {
+        .AwaitAuthDecision => fail Error.InvalidState("must call accept_auth or reject_auth before feeding more bytes"),
+        .AwaitRequestDecision => fail Error.InvalidState("must call accept_request or reject_request before feeding more bytes"),
+        .Established => fail Error.InvalidState("server handshake is already established"),
+        .Failed => fail Error.InvalidState("server handshake has already failed"),
+        _ => (),
+    }
+    if chunk.len() > 0u64 {
+        hs.rx.push_bytes(chunk)
+    }
+    loop {
+        match hs.phase {
+            .AwaitGreeting => {
+                let decoded: DecodeStatus<ClientGreeting> = try {
+                    decode_client_greeting(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(greeting, consumed) => {
+                        hs.rx.consume(consumed)
+                        let chosen: AuthMethod = select_server_method(hs.policy, greeting)
+                        hs.selected = .Some(chosen)
+                        let sel_wire: Vec<u8> = encode_server_selection(ServerSelection { method: chosen })
+                        hs.tx.push_bytes(sel_wire.view_of())
+                        match chosen {
+                            .NoAuth => {
+                                hs.phase = .AwaitRequest
+                                continue
+                            }
+                            .UsernamePassword => {
+                                hs.phase = .AwaitAuth
+                                continue
+                            }
+                            _ => {
+                                hs.phase = .Failed
+                                fail Error.NoAcceptableMethod
+                            }
+                        }
+                    }
+                }
+            }
+            .AwaitAuth => {
+                let decoded: DecodeStatus<UserPassRequest> = try {
+                    decode_user_pass_request(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(creds, consumed) => {
+                        hs.rx.consume(consumed)
+                        hs.phase = .AwaitAuthDecision
+                        break .Authenticate(creds)
+                    }
+                }
+            }
+            .AwaitRequest => {
+                let decoded: DecodeStatus<Request> = try {
+                    decode_request(hs.rx.view_of())?
+                } catch {
+                    err => {
+                        hs.phase = .Failed
+                        fail err
+                    }
+                }
+                match decoded {
+                    .Incomplete(need) => break if hs.tx.len() > 0u64 { .SendReady } else { .NeedMore(need) },
+                    .Complete(req, consumed) => {
+                        hs.rx.consume(consumed)
+                        hs.phase = .AwaitRequestDecision
+                        break .RequestReady(req)
+                    }
+                }
+            }
+            _ => fail Error.InvalidState("unexpected server handshake phase"),
+        }
+    }
+}
+
+/// Accepts the client's RFC 1929 credentials, queueing `VER=1, STATUS=0x00` into `drain_tx()` and
+/// advancing the server state machine to `AwaitRequest`.
+pub fn Socks5ServerHandshake.accept_auth(mut hs: Socks5ServerHandshake) fails { Error } {
+    if !(hs.phase is .AwaitAuthDecision) {
+        fail Error.InvalidState("accept_auth requires AwaitAuthDecision phase")
+    }
+    let wire: Vec<u8> = encode_user_pass_reply(UserPassReply.succeeded())
+    hs.tx.push_bytes(wire.view_of())
+    hs.phase = .AwaitRequest
+}
+
+/// Rejects the client's RFC 1929 credentials, queueing `VER=1, STATUS=status` (non-zero) into
+/// `drain_tx()` and transitioning to `Failed`.
+pub fn Socks5ServerHandshake.reject_auth(mut hs: Socks5ServerHandshake, status: u8) fails { Error } {
+    if !(hs.phase is .AwaitAuthDecision) {
+        fail Error.InvalidState("reject_auth requires AwaitAuthDecision phase")
+    }
+    let wire: Vec<u8> = encode_user_pass_reply(UserPassReply.failed(status))
+    hs.tx.push_bytes(wire.view_of())
+    hs.phase = .Failed
+}
+
+/// Accepts the client's SOCKS5 request with server-bound target `bound`, queueing the `Succeeded`
+/// [[Reply]] into `drain_tx()` and transitioning to `Established`.
+pub fn Socks5ServerHandshake.accept_request(mut hs: Socks5ServerHandshake, move bound: Target) fails { Error } {
+    if !(hs.phase is .AwaitRequestDecision) {
+        fail Error.InvalidState("accept_request requires AwaitRequestDecision phase")
+    }
+    let wire: Vec<u8> = encode_reply(Reply.succeeded(move bound))?
+    hs.tx.push_bytes(wire.view_of())
+    hs.phase = .Established
+}
+
+/// Rejects the client's SOCKS5 request with `code` (mapped to `GeneralFailure` if `Succeeded` was
+/// passed), queueing the error [[Reply]] into `drain_tx()` and transitioning to `Failed`.
+pub fn Socks5ServerHandshake.reject_request(mut hs: Socks5ServerHandshake, code: ReplyCode) fails { Error } {
+    if !(hs.phase is .AwaitRequestDecision) {
+        fail Error.InvalidState("reject_request requires AwaitRequestDecision phase")
+    }
+    let err_code: ReplyCode = if code is .Succeeded { .GeneralFailure } else { code }
+    let wire: Vec<u8> = encode_reply(Reply.error(err_code))?
+    hs.tx.push_bytes(wire.view_of())
+    hs.phase = .Failed
+}

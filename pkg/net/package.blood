@@ -1,0 +1,12 @@
+/// `socks.net`: TCP/UDP client and server adapter for SOCKS5, HAProxy PROXY Protocol v1/v2,
+/// and HTTP CONNECT over `std.sys.Net` and `std.sys.Clock`.
+Package {
+    name: "socks.net"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Net]
+    test_caps: [.Clock, .Net, .Scheduler]
+    deps: [
+        Dep { name: "socks", caps: [] }
+    ]
+}

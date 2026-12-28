@@ -1,0 +1,16 @@
+.blood/
+.blood-db/
+/target/
+/dist/
+/tmp/
+*.profdata
+*.profraw
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+/socks_examples
+.DS_Store
+.env
+.env.*

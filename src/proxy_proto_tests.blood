@@ -1,0 +1,398 @@
+/// Comprehensive unit tests and HAProxy specification test vectors for `socks.proxy_proto`
+/// (PROXY Protocol v1 text and v2 binary + TLVs + SSL sub-TLVs + Castagnoli CRC-32C).
+namespace socks.proxy_proto
+
+priv fn repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    Vec.filled<u8>(n, b)
+}
+
+test "crc32c: RFC 3720 / RFC 4960 Castagnoli reference vector" {
+    // Standard Castagnoli CRC-32C check value for ASCII "123456789" is 0xE3069283.
+    assert crc32c(b"123456789") == 0xE3069283u32
+    assert crc32c(b"") == 0x00000000u32
+}
+
+test "proxy_proto v1: HAProxy spec §2.1 vectors (TCP4, TCP6 107-byte worst case, UNKNOWN)" {
+    // Spec §2.1 TCP4 example (56 bytes)
+    let v1_max_v4: [u8] = b"PROXY TCP4 255.255.255.255 255.255.255.255 65535 65535\r\n"
+    assert v1_max_v4.len() == 56u64
+    for i in 0u64..v1_max_v4.len() {
+        assert decode_v1(v1_max_v4[0u64..i])? is .Incomplete(_)
+        assert decode(v1_max_v4[0u64..i])? is .Incomplete(_)
+    }
+    let expected_v4: Header = Header.v1_tcp4(
+        std.sys.Ipv4Addr.from_octets([255u8, 255u8, 255u8, 255u8]),
+        std.sys.Ipv4Addr.from_octets([255u8, 255u8, 255u8, 255u8]),
+        65535u16,
+        65535u16,
+    )
+    assert decode_v1(v1_max_v4)? == .Complete(expected_v4.clone(), 56u64)
+    assert decode(v1_max_v4)? == .Complete(expected_v4.clone(), 56u64)
+    assert encode_v1(expected_v4)?.view_of().eq(v1_max_v4)
+
+    // Spec §2.1 TCP6 worst-case example (104 bytes) and UNKNOWN worst-case (exact 107 bytes = V1_MAX_LEN)
+    let v1_max_v6: [u8] = b"PROXY TCP6 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n"
+    assert v1_max_v6.len() == 104u64
+    for i in 0u64..v1_max_v6.len() {
+        assert decode_v1(v1_max_v6[0u64..i])? is .Incomplete(_)
+    }
+    let ffff: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")?
+    let expected_v6: Header = Header.v1_tcp6(ffff, ffff, 65535u16, 65535u16)
+    assert decode_v1(v1_max_v6)? == .Complete(expected_v6.clone(), 104u64)
+
+    let v1_max_unk: [u8] = b"PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n"
+    assert v1_max_unk.len() == V1_MAX_LEN
+    for i in 0u64..v1_max_unk.len() {
+        assert decode_v1(v1_max_unk[0u64..i])? is .Incomplete(_)
+    }
+    assert decode_v1(v1_max_unk)? == .Complete(Header.v1_unknown(), V1_MAX_LEN)
+
+    // Standard TCP6 with compressed notation, port 0, and trailing HTTP bytes
+    let v1_v6_trail: [u8] = b"PROXY TCP6 2001:db8::1 2001:db8::2 0 443\r\nGET / HTTP/1.1\r\n"
+    match decode(v1_v6_trail)? {
+        .Complete(hdr, consumed) => {
+            assert hdr == Header.v1_tcp6(
+                std.sys.Ipv6Addr.parse("2001:db8::1")?,
+                std.sys.Ipv6Addr.parse("2001:db8::2")?,
+                0u16,
+                443u16,
+            )
+            assert consumed == 42u64
+            assert v1_v6_trail[consumed..v1_v6_trail.len()].eq(b"GET / HTTP/1.1\r\n")
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // UNKNOWN bare and UNKNOWN with arbitrary trailing fields before CRLF
+    let unk1: [u8] = b"PROXY UNKNOWN\r\n"
+    assert decode(unk1)? == .Complete(Header.v1_unknown(), 15u64)
+    assert encode(Header.v1_unknown())?.view_of().eq(unk1)
+
+    let unk2: [u8] = b"PROXY UNKNOWN ffff::1 ffff::2 1234 5678\r\nPAYLOAD"
+    match decode_v1(unk2)? {
+        .Complete(hdr, consumed) => {
+            assert hdr == Header.v1_unknown()
+            assert consumed == 41u64
+            assert unk2[consumed..unk2.len()].eq(b"PAYLOAD")
+        }
+        .Incomplete(_) => assert false,
+    }
+}
+
+test "proxy_proto v1: strict rejections (length > 107, bare LF/CR, leading zeroes, bad fields)" {
+    // 108-byte line (1 byte past V1_MAX_LEN)
+    let over_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_buf.push_str("PROXY UNKNOWN ")
+    for _ in 0u64..92u64 {
+        over_buf.push_byte('x')
+    }
+    over_buf.push_str("\r\n")
+    assert over_buf.len() == 108u64
+    let r_over: Result<socks.DecodeStatus<Header>, Error> = try {
+        .Ok(decode_v1(over_buf.view_of())?)
+    } catch { e => .Err(e) }
+    assert r_over is .Err(.HeaderTooLong(_))
+
+    // 107 bytes with no CRLF at all
+    let no_crlf: std.bytes.Bytes = std.bytes.Bytes.new()
+    no_crlf.push_str("PROXY ")
+    for _ in 0u64..101u64 {
+        no_crlf.push_byte('A')
+    }
+    assert no_crlf.len() == 107u64
+    let r_no_crlf: Result<socks.DecodeStatus<Header>, Error> = try {
+        .Ok(decode_v1(no_crlf.view_of())?)
+    } catch { e => .Err(e) }
+    assert r_no_crlf is .Err(.HeaderTooLong(_))
+
+    // Malformed lines
+    let bad_lines: Vec<str> = [
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 443\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 443\r ",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 080 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 00 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 65536 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 -1 443\r\n",
+        "PROXY TCP4 01.2.3.4 5.6.7.8 80 443\r\n",
+        "PROXY TCP4 1.2.3.4  5.6.7.8 80 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 443 extra\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80\r\n",
+        "PROXY TCP4 ::1 ::2 80 443\r\n",
+        "PROXY TCP6 1.2.3.4 5.6.7.8 80 443\r\n",
+        "PROXY UDP4 1.2.3.4 5.6.7.8 80 443\r\n",
+        "PROXY UNKNOWNFOO\r\n",
+    ]
+    for line in bad_lines {
+        let res: Result<socks.DecodeStatus<Header>, Error> = try {
+            .Ok(decode_v1(line)?)
+        } catch { e => .Err(e) }
+        assert res is .Err(.InvalidV1Header(_))
+    }
+
+    // Invalid signature fails fast
+    let bad_sig: Result<socks.DecodeStatus<Header>, Error> = try {
+        .Ok(decode(b"GET / HTTP/1.1\r\n")?)
+    } catch { e => .Err(e) }
+    assert bad_sig == .Err(.InvalidSignature)
+
+    // encode_v1 error cases
+    let v1_tlv: Header = Header {
+        version: .V1,
+        command: .Proxy,
+        family: .Unspec,
+        protocol: .Unspec,
+        address: .Unspec,
+        tlvs: [.Authority("a.example")],
+    }
+    let r_tlv: Result<Vec<u8>, Error> = try { .Ok(encode_v1(v1_tlv)?) } catch { e => .Err(e) }
+    assert r_tlv is .Err(.UnsupportedInV1(_))
+
+    let v1_udp: Header = Header.v2_ipv4(
+        .Dgram,
+        std.sys.Ipv4Addr.from_octets([1u8, 2u8, 3u8, 4u8]),
+        std.sys.Ipv4Addr.from_octets([5u8, 6u8, 7u8, 8u8]),
+        1000u16,
+        2000u16,
+        [],
+    )
+    let r_udp: Result<Vec<u8>, Error> = try { .Ok(encode_v1(v1_udp)?) } catch { e => .Err(e) }
+    assert r_udp is .Err(.UnsupportedInV1(_))
+
+    let v1_unix: Header = Header.v2_unix(.Stream, "/a", "/b", [])
+    let r_unix: Result<Vec<u8>, Error> = try { .Ok(encode_v1(v1_unix)?) } catch { e => .Err(e) }
+    assert r_unix is .Err(.UnsupportedInV1(_))
+
+    let v1_mismatch: Header = Header {
+        version: .V1,
+        command: .Proxy,
+        family: .Inet6,
+        protocol: .Stream,
+        address: .Ipv4 {
+            src_ip: std.sys.Ipv4Addr.from_octets([1u8, 2u8, 3u8, 4u8]),
+            dst_ip: std.sys.Ipv4Addr.from_octets([5u8, 6u8, 7u8, 8u8]),
+            src_port: 1u16,
+            dst_port: 2u16,
+        },
+        tlvs: [],
+    }
+    let r_mis: Result<Vec<u8>, Error> = try { .Ok(encode_v1(v1_mismatch)?) } catch { e => .Err(e) }
+    assert r_mis is .Err(.InvalidHeader(_))
+}
+
+test "proxy_proto v2: exact binary vectors for LOCAL, IPv4, IPv6, and AF_UNIX (Stream & Dgram)" {
+    // 1. LOCAL + AF_UNSPEC (16 bytes)
+    let local: Header = Header.v2_local([])
+    let local_wire: Vec<u8> = encode_v2(local)?
+    assert local_wire.len() == 16u64
+    assert local_wire.view_of()[0u64..12u64].eq(V2_SIGNATURE)
+    assert local_wire.view_of()[12u64..16u64].eq([0x20u8, 0x00u8, 0x00u8, 0x00u8])
+    for i in 0u64..local_wire.len() {
+        assert decode(local_wire.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    assert decode(local_wire.view_of())? == .Complete(local, 16u64)
+
+    // 2. PROXY + TCP4 (28 bytes)
+    let tcp4: Header = Header.v2_ipv4(
+        .Stream,
+        std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]),
+        std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 2u8]),
+        54321u16,
+        443u16,
+        [],
+    )
+    let tcp4_wire: Vec<u8> = encode(tcp4)?
+    assert tcp4_wire.len() == 28u64
+    assert tcp4_wire[12] == 0x21u8
+    assert tcp4_wire[13] == 0x11u8
+    assert tcp4_wire[14] == 0x00u8
+    assert tcp4_wire[15] == 0x0Cu8
+    assert tcp4_wire.view_of()[16u64..28u64].eq([
+        192u8, 0u8, 2u8, 1u8,
+        198u8, 51u8, 100u8, 2u8,
+        0xD4u8, 0x31u8,
+        0x01u8, 0xBBu8,
+    ])
+    assert decode_v2(tcp4_wire.view_of())? == .Complete(tcp4, 28u64)
+
+    // 3. PROXY + UDP6 (52 bytes)
+    let udp6: Header = Header.v2_ipv6(
+        .Dgram,
+        std.sys.Ipv6Addr.parse("2001:db8::10")?,
+        std.sys.Ipv6Addr.parse("2001:db8::20")?,
+        12345u16,
+        53u16,
+        [],
+    )
+    let udp6_wire: Vec<u8> = encode_v2(udp6)?
+    assert udp6_wire.len() == 52u64
+    assert udp6_wire[12] == 0x21u8
+    assert udp6_wire[13] == 0x22u8
+    assert decode(udp6_wire.view_of())? == .Complete(udp6, 52u64)
+
+    // 4. PROXY + AF_UNIX stream (232 bytes) including exact 108-byte path boundary
+    let path108_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(108u64)
+    path108_buf.push_byte('/')
+    for _ in 0u64..107u64 {
+        path108_buf.push_byte('s')
+    }
+    let path108: str = path108_buf.to_str() ?? ""
+    assert path108.len() == 108u64
+    let unix_hdr: Header = Header.v2_unix(.Stream, path108, "/run/backend.sock", [])
+    let unix_wire: Vec<u8> = encode_v2(unix_hdr)?
+    assert unix_wire.len() == 232u64
+    assert unix_wire[13] == 0x31u8
+    assert decode_v2(unix_wire.view_of())? == .Complete(unix_hdr, 232u64)
+
+    // 109-byte Unix path rejected
+    let path109: str = "${path108}x"
+    let bad_unix: Result<Vec<u8>, Error> = try {
+        .Ok(encode_v2(Header.v2_unix(.Dgram, path109, "", []))?)
+    } catch { e => .Err(e) }
+    assert bad_unix is .Err(.InvalidUnixPath(_))
+}
+
+test "proxy_proto v2: all TLVs, all SSL sub-TLVs, CRC32C verification, and bit-flip detection" {
+    let alpn: Vec<u8> = b"h2"
+    let uid: Vec<u8> = b"conn-9f8e7d6c"
+    let custom_val: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let sub_custom: Vec<u8> = [0x01u8, 0x02u8]
+    let ssl_info: SslInfo = SslInfo {
+        client: PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN | PP2_CLIENT_CERT_SESS,
+        verify: 0u32,
+        sub_tlvs: [
+            .Version("TLSv1.3"),
+            .Cn("client.example.com"),
+            .Cipher("TLS_AES_256_GCM_SHA384"),
+            .SigAlg("SHA256"),
+            .KeyAlg("EC256"),
+            .Group("X25519"),
+            .SigScheme("ecdsa_secp256r1_sha256"),
+            .Custom { kind: 0x2Fu8, value: sub_custom },
+        ],
+    }
+    let header: Header = Header.v2_ipv4(
+        .Stream,
+        std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 5u8]),
+        std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 9u8]),
+        44444u16,
+        443u16,
+        [
+            .Alpn(alpn.clone()),
+            .Authority("edge.example.com"),
+            Tlv.noop(4u16),
+            .UniqueId(uid.clone()),
+            .Ssl(ssl_info.clone()),
+            .Netns("tenant-prod"),
+            .Custom { kind: 0xE0u8, value: custom_val },
+        ],
+    )
+    let wire: Vec<u8> = encode_v2_with_crc32c(header)?
+
+    // Incremental byte-by-byte decode with trailing payload
+    let with_tail: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+    with_tail.push_str("TLS-CLIENT-HELLO")
+    for i in 0u64..wire.len() {
+        assert decode(with_tail.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    match decode(with_tail.view_of())? {
+        .Complete(dec, consumed) => {
+            assert consumed == wire.len()
+            assert with_tail.view_of()[consumed..with_tail.len()].eq(b"TLS-CLIENT-HELLO")
+            assert dec.authority() == .Some("edge.example.com")
+            assert dec.alpn() == .Some(alpn)
+            assert dec.unique_id() == .Some(uid)
+            assert dec.netns() == .Some("tenant-prod")
+            assert dec.ssl() == .Some(ssl_info)
+            assert dec.crc32c_value() is .Some(_)
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // Flipping a bit in the IP address, port, TLV value, or CRC32C value triggers Crc32cMismatch
+    let corrupt_positions: Vec<u64> = [16u64, 24u64, 32u64, wire.len() - 1u64]
+    for pos in corrupt_positions {
+        let corrupted: Vec<u8> = wire.clone()
+        corrupted[pos] = corrupted[pos] ^ 0x01u8
+        let res: Result<socks.DecodeStatus<Header>, Error> = try {
+            .Ok(decode_v2(corrupted.view_of())?)
+        } catch { e => .Err(e) }
+        assert res is .Err(.Crc32cMismatch { .. })
+    }
+}
+
+test "proxy_proto v2: malformed headers, invalid TLVs, and duplicate CRC32C rejections" {
+    // Helper to build a raw v2 header from 4 header bytes + payload
+    let sig: [u8; 12] = V2_SIGNATURE
+
+    // Wrong version nibble (0x31)
+    let bad_ver: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ver.push_bytes(sig)
+    bad_ver.push_bytes([0x31u8, 0x00u8, 0x00u8, 0x00u8])
+    let r_ver: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(bad_ver.view_of())?) } catch { e => .Err(e) }
+    assert r_ver == .Err(.InvalidVersion(3u8))
+
+    // Unknown command nibble (0x22)
+    let bad_cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_cmd.push_bytes(sig)
+    bad_cmd.push_bytes([0x22u8, 0x00u8, 0x00u8, 0x00u8])
+    let r_cmd: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(bad_cmd.view_of())?) } catch { e => .Err(e) }
+    assert r_cmd == .Err(.InvalidCommand(2u8))
+
+    // Unknown family nibble (0x41)
+    let bad_fam: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_fam.push_bytes(sig)
+    bad_fam.push_bytes([0x21u8, 0x41u8, 0x00u8, 0x00u8])
+    let r_fam: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(bad_fam.view_of())?) } catch { e => .Err(e) }
+    assert r_fam == .Err(.InvalidAddressFamily(4u8))
+
+    // Mismatched Unspec (0x10: AF_INET + UNSPEC)
+    let bad_proto: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_proto.push_bytes(sig)
+    bad_proto.push_bytes([0x21u8, 0x10u8, 0x00u8, 0x00u8])
+    let r_proto: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(bad_proto.view_of())?) } catch { e => .Err(e) }
+    assert r_proto == .Err(.InvalidTransportProtocol(0u8))
+
+    // Truncated IPv4 address block (declared payload_len = 8 < 12)
+    let trunc_addr: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc_addr.push_bytes(sig)
+    trunc_addr.push_bytes([0x21u8, 0x11u8, 0x00u8, 0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let r_trunc: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(trunc_addr.view_of())?) } catch { e => .Err(e) }
+    assert r_trunc == .Err(.TruncatedAddress { expected: 12u64, actual: 8u64 })
+
+    // Truncated TLV value (claims length 10, only 2 bytes present)
+    let trunc_tlv: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc_tlv.push_bytes(sig)
+    trunc_tlv.push_bytes([0x20u8, 0x00u8, 0x00u8, 0x05u8, 0x01u8, 0x00u8, 0x0Au8, 0x41u8, 0x42u8])
+    let r_ttlv: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(trunc_tlv.view_of())?) } catch { e => .Err(e) }
+    assert r_ttlv is .Err(.InvalidTlv(_))
+
+    // Wrong PP2_TYPE_CRC32C length (2 bytes instead of 4)
+    let bad_crc_len: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_crc_len.push_bytes(sig)
+    bad_crc_len.push_bytes([0x20u8, 0x00u8, 0x00u8, 0x05u8, PP2_TYPE_CRC32C, 0x00u8, 0x02u8, 0u8, 0u8])
+    let r_crclen: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(bad_crc_len.view_of())?) } catch { e => .Err(e) }
+    assert r_crclen is .Err(.InvalidTlv(_))
+
+    // PP2_TYPE_SSL shorter than 5 bytes
+    let short_ssl: std.bytes.Bytes = std.bytes.Bytes.new()
+    short_ssl.push_bytes(sig)
+    short_ssl.push_bytes([0x20u8, 0x00u8, 0x00u8, 0x06u8, PP2_TYPE_SSL, 0x00u8, 0x03u8, 0x01u8, 0u8, 0u8])
+    let r_ssl: Result<socks.DecodeStatus<Header>, Error> = try { .Ok(decode_v2(short_ssl.view_of())?) } catch { e => .Err(e) }
+    assert r_ssl is .Err(.InvalidTlv(_))
+
+    // Encode rejections: duplicate CRC32C, Custom kind 0x03, UniqueId > 128 bytes
+    let dup_crc: Result<Vec<u8>, Error> = try {
+        .Ok(encode_v2(Header.v2_local([.Crc32c(0u32), .Crc32c(0u32)]))?)
+    } catch { e => .Err(e) }
+    assert dup_crc is .Err(.InvalidTlv(_))
+
+    let custom_crc: Result<Vec<u8>, Error> = try {
+        .Ok(encode_v2(Header.v2_local([.Custom { kind: PP2_TYPE_CRC32C, value: [0u8, 0u8, 0u8, 0u8] }]))?)
+    } catch { e => .Err(e) }
+    assert custom_crc is .Err(.InvalidTlv(_))
+
+    let big_uid: Result<Vec<u8>, Error> = try {
+        .Ok(encode_v2(Header.v2_local([.UniqueId(repeat_byte(0xAAu8, 129u64))]))?)
+    } catch { e => .Err(e) }
+    assert big_uid is .Err(.InvalidTlv(_))
+}

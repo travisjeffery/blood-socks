@@ -1,0 +1,499 @@
+/// Core data types, constants, errors, and streaming decode status for SOCKS5 (RFC 1928 /
+/// RFC 1929), shared across the `socks` wire codecs and Sans-I/O handshake state machines.
+namespace socks
+
+/// SOCKS protocol version 5 identifier (`VER = 0x05`, RFC 1928).
+pub const SOCKS5_VERSION: u8 = 0x05u8
+
+/// RFC 1929 username/password subnegotiation version identifier (`VER = 0x01`).
+pub const AUTH_SUBNEG_VERSION: u8 = 0x01u8
+
+/// SOCKS5 address type byte for IPv4 (`ATYP = 0x01`).
+pub const ATYP_IPV4: u8 = 0x01u8
+
+/// SOCKS5 address type byte for domain name (`ATYP = 0x03`).
+pub const ATYP_DOMAIN: u8 = 0x03u8
+
+/// SOCKS5 address type byte for IPv6 (`ATYP = 0x04`).
+pub const ATYP_IPV6: u8 = 0x04u8
+
+/// Maximum allowed byte length of a SOCKS5 domain name (`1..=255`).
+pub const MAX_DOMAIN_LEN: u64 = 255u64
+
+/// Maximum allowed byte length of an RFC 1929 username or password (`1..=255`).
+pub const MAX_CREDENTIAL_LEN: u64 = 255u64
+
+/// Incremental streaming decoder result so partial TCP reads never fail spuriously.
+@derive(Copy, Eq, Show)
+pub enum DecodeStatus<T> {
+    /// A complete frame was decoded, consuming the exact leading byte count from the buffer.
+    Complete(T, u64),
+    /// More input bytes are required; payload is a lower bound (`>= 1`) on additional bytes needed.
+    Incomplete(u64),
+}
+
+/// Recoverable protocol, validation, and state-machine errors for SOCKS5 (RFC 1928 / RFC 1929).
+@derive(Eq, Show)
+pub enum Error {
+    /// Unexpected SOCKS version byte (expected `0x05`).
+    InvalidVersion(u8),
+    /// Unexpected RFC 1929 subnegotiation version byte (expected `0x01`).
+    InvalidAuthVersion(u8),
+    /// Non-zero reserved field (`RSV`) in a request, reply, or UDP relay header.
+    InvalidReserved(u16),
+    /// Unknown or unsupported SOCKS5 command byte.
+    InvalidCommand(u8),
+    /// Unknown or unsupported SOCKS5 address type (`ATYP`) byte.
+    InvalidAddressType(u8),
+    /// Unknown or unassigned SOCKS5 reply code (`> 0x08`).
+    InvalidReplyCode(u8),
+    /// Client greeting method list was empty, exceeded 255 entries, or contained `0xFF`.
+    InvalidMethodList(str),
+    /// Domain name was empty, longer than 255 bytes, contained control/whitespace bytes, or was invalid UTF-8.
+    InvalidDomain(str),
+    /// RFC 1929 username or password violated `1..=255` length or UTF-8 validation.
+    InvalidCredentials(str),
+    /// No mutually acceptable authentication method was available (`0xFF`).
+    NoAcceptableMethod,
+    /// Server rejected RFC 1929 username/password authentication with a non-zero status code.
+    AuthenticationFailed(u8),
+    /// Server rejected the SOCKS5 command request with a non-zero [[ReplyCode]].
+    RequestRejected(ReplyCode),
+    /// SOCKS5 UDP relay packet was truncated or malformed.
+    InvalidUdpPacket(str),
+    /// Handshake state-machine operation was called in an invalid phase.
+    InvalidState(str),
+}
+
+/// Host address carried in SOCKS5 requests, replies, and UDP relay headers (RFC 1928 §5).
+@derive(Eq, Show)
+pub enum TargetAddr {
+    /// IPv4 address as four network-order octets (`ATYP = 0x01`).
+    Ipv4([u8; 4]),
+    /// IPv6 address as sixteen network-order octets (`ATYP = 0x04`).
+    Ipv6([u8; 16]),
+    /// Domain name of `1..=255` bytes (`ATYP = 0x03`).
+    Domain(str),
+}
+
+/// Validates that `host` is a legal SOCKS5 domain name (`1..=255` bytes, no NUL/CR/LF,
+/// whitespace, control bytes, or URI authority delimiters).
+pub fn validate_domain(host: str) fails { Error } {
+    let n: u64 = host.len()
+    if n == 0u64 {
+        fail Error.InvalidDomain("domain name must not be empty")
+    }
+    if n > MAX_DOMAIN_LEN {
+        fail Error.InvalidDomain("domain name exceeds 255 bytes")
+    }
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail Error.InvalidDomain("domain name contains control or whitespace byte")
+        }
+        match b {
+            ':' | '/' | '?' | '#' | '@' | '[' | ']' | '\\' => {
+                fail Error.InvalidDomain("domain name contains forbidden URI delimiter")
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Constructs an IPv4 [[TargetAddr]] from four octets.
+pub fn TargetAddr.ipv4(a: u8, b: u8, c: u8, d: u8) -> TargetAddr {
+    .Ipv4([a, b, c, d])
+}
+
+/// Constructs an IPv4 [[TargetAddr]] from a [[std.sys.Ipv4Addr]].
+pub fn TargetAddr.from_ipv4(ip: std.sys.Ipv4Addr) -> TargetAddr {
+    .Ipv4(ip.octets())
+}
+
+/// Constructs an IPv6 [[TargetAddr]] from a [[std.sys.Ipv6Addr]].
+pub fn TargetAddr.from_ipv6(ip: std.sys.Ipv6Addr) -> TargetAddr {
+    .Ipv6(ip.octets())
+}
+
+/// Constructs an IPv4 or IPv6 [[TargetAddr]] from a [[std.sys.IpAddr]].
+pub fn TargetAddr.from_ip(ip: std.sys.IpAddr) -> TargetAddr {
+    match ip {
+        .V4(v4) => .Ipv4(v4.octets()),
+        .V6(v6) => .Ipv6(v6.octets()),
+    }
+}
+
+/// Constructs a validated domain [[TargetAddr]] (`1..=255` bytes).
+pub fn TargetAddr.domain(host: str) -> TargetAddr fails { Error } {
+    validate_domain(host)?
+    .Domain(host.clone())
+}
+
+/// Parses `host` as an IPv4 literal, an IPv6 literal, or a validated domain name.
+pub fn TargetAddr.parse(host: str) -> TargetAddr fails { Error } {
+    let parsed_ip: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed_ip {
+        .Some(ip) => TargetAddr.from_ip(ip),
+        .None => TargetAddr.domain(host)?,
+    }
+}
+
+/// Returns the SOCKS5 `ATYP` byte for `addr`.
+pub fn TargetAddr.atyp(addr: TargetAddr) -> u8 {
+    match addr {
+        .Ipv4(_) => ATYP_IPV4,
+        .Domain(_) => ATYP_DOMAIN,
+        .Ipv6(_) => ATYP_IPV6,
+    }
+}
+
+/// Returns the exact encoded wire byte length of `ATYP + ADDR` for `addr`.
+pub fn TargetAddr.wire_len(addr: TargetAddr) -> u64 {
+    match addr {
+        .Ipv4(_) => 5u64,
+        .Ipv6(_) => 17u64,
+        .Domain(name) => 2u64 + name.len(),
+    }
+}
+
+/// Formats `addr` as dotted-quad IPv4, RFC 5952 IPv6, or bare domain text.
+pub fn TargetAddr.text(addr: TargetAddr) -> str {
+    match addr {
+        .Ipv4(octs) => std.sys.Ipv4Addr.from_octets(octs).text(),
+        .Ipv6(octs) => std.sys.Ipv6Addr.from_octets(octs).text(),
+        .Domain(name) => name.clone(),
+    }
+}
+
+/// Destination or bound host address paired with a TCP/UDP port (`DST.ADDR` + `DST.PORT`).
+@derive(Eq, Show)
+pub struct Target {
+    /// Host address (IPv4, IPv6, or domain name).
+    pub addr: TargetAddr,
+    /// Port number in host byte order (encoded big-endian on the wire).
+    pub port: u16,
+}
+
+/// Creates a [[Target]] from an owned [[TargetAddr]] and `port`.
+pub fn Target.new(move addr: TargetAddr, port: u16) -> Target {
+    Target { addr, port }
+}
+
+/// Creates a [[Target]] from a [[std.sys.SocketAddr]].
+pub fn Target.from_socket_addr(sa: std.sys.SocketAddr) -> Target {
+    Target {
+        addr: TargetAddr.from_ip(sa.ip()),
+        port: sa.port(),
+    }
+}
+
+/// Converts an IPv4 or IPv6 [[Target]] to a [[std.sys.SocketAddr]]; returns `.None` for domains.
+pub fn Target.to_socket_addr(t: Target) -> Option<std.sys.SocketAddr> {
+    match t.addr {
+        .Ipv4(octs) => .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), t.port)),
+        .Ipv6(octs) => .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octs), t.port)),
+        .Domain(_) => .None,
+    }
+}
+
+/// Returns `0.0.0.0:0`, used as a placeholder bound address in error replies and UDP associate requests.
+pub fn Target.unspecified_v4() -> Target {
+    Target {
+        addr: .Ipv4([0u8, 0u8, 0u8, 0u8]),
+        port: 0u16,
+    }
+}
+
+/// Formats `t` in RFC 3986 `host:port` authority form, bracketing IPv6 addresses (`[::1]:443`).
+pub fn Target.authority(t: Target) -> str {
+    match t.addr {
+        .Ipv4(octs) => "${std.sys.Ipv4Addr.from_octets(octs).text()}:${t.port}",
+        .Ipv6(octs) => "[${std.sys.Ipv6Addr.from_octets(octs).text()}]:${t.port}",
+        .Domain(name) => "${name}:${t.port}",
+    }
+}
+
+/// SOCKS5 authentication method identifier (RFC 1928 §3).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AuthMethod {
+    /// `0x00`: No authentication required.
+    NoAuth,
+    /// `0x01`: GSSAPI authentication.
+    GssApi,
+    /// `0x02`: Username/password authentication (RFC 1929).
+    UsernamePassword,
+    /// `0xFF`: No acceptable authentication methods (server selection only).
+    NoAcceptable,
+    /// Any other IANA-assigned or private method identifier (`0x03..=0xFE`).
+    Other(u8),
+}
+
+/// Encodes an [[AuthMethod]] to its single wire byte.
+pub fn AuthMethod.to_byte(m: AuthMethod) -> u8 {
+    match m {
+        .NoAuth => 0x00u8,
+        .GssApi => 0x01u8,
+        .UsernamePassword => 0x02u8,
+        .NoAcceptable => 0xFFu8,
+        .Other(b) => b,
+    }
+}
+
+/// Decodes a wire byte into its corresponding [[AuthMethod]].
+pub fn AuthMethod.from_byte(b: u8) -> AuthMethod {
+    match b {
+        0x00u8 => .NoAuth,
+        0x01u8 => .GssApi,
+        0x02u8 => .UsernamePassword,
+        0xFFu8 => .NoAcceptable,
+        other => .Other(other),
+    }
+}
+
+/// SOCKS5 client request command code (RFC 1928 §4).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Command {
+    /// `0x01`: Establish a TCP stream connection to the destination.
+    Connect,
+    /// `0x02`: Bind a server-side listening port for an inbound TCP connection.
+    Bind,
+    /// `0x03`: Establish a UDP relay association.
+    UdpAssociate,
+}
+
+/// Encodes a [[Command]] to its wire byte (`0x01`, `0x02`, or `0x03`).
+pub fn Command.to_byte(c: Command) -> u8 {
+    match c {
+        .Connect => 0x01u8,
+        .Bind => 0x02u8,
+        .UdpAssociate => 0x03u8,
+    }
+}
+
+/// Decodes a wire command byte into [[Command]].
+pub fn Command.from_byte(b: u8) -> Command fails { Error } {
+    match b {
+        0x01u8 => .Connect,
+        0x02u8 => .Bind,
+        0x03u8 => .UdpAssociate,
+        other => fail Error.InvalidCommand(other),
+    }
+}
+
+/// All nine standard SOCKS5 server reply status codes (RFC 1928 §6).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReplyCode {
+    /// `0x00`: Request succeeded.
+    Succeeded,
+    /// `0x01`: General SOCKS server failure.
+    GeneralFailure,
+    /// `0x02`: Connection not allowed by ruleset.
+    NotAllowed,
+    /// `0x03`: Network unreachable.
+    NetworkUnreachable,
+    /// `0x04`: Host unreachable.
+    HostUnreachable,
+    /// `0x05`: Connection refused.
+    ConnectionRefused,
+    /// `0x06`: TTL expired.
+    TtlExpired,
+    /// `0x07`: Command not supported.
+    CommandNotSupported,
+    /// `0x08`: Address type not supported.
+    AddressTypeNotSupported,
+}
+
+/// Encodes a [[ReplyCode]] to its wire byte (`0x00..=0x08`).
+pub fn ReplyCode.to_byte(code: ReplyCode) -> u8 {
+    match code {
+        .Succeeded => 0x00u8,
+        .GeneralFailure => 0x01u8,
+        .NotAllowed => 0x02u8,
+        .NetworkUnreachable => 0x03u8,
+        .HostUnreachable => 0x04u8,
+        .ConnectionRefused => 0x05u8,
+        .TtlExpired => 0x06u8,
+        .CommandNotSupported => 0x07u8,
+        .AddressTypeNotSupported => 0x08u8,
+    }
+}
+
+/// Decodes a wire reply status byte (`0x00..=0x08`) into [[ReplyCode]].
+pub fn ReplyCode.from_byte(b: u8) -> ReplyCode fails { Error } {
+    match b {
+        0x00u8 => .Succeeded,
+        0x01u8 => .GeneralFailure,
+        0x02u8 => .NotAllowed,
+        0x03u8 => .NetworkUnreachable,
+        0x04u8 => .HostUnreachable,
+        0x05u8 => .ConnectionRefused,
+        0x06u8 => .TtlExpired,
+        0x07u8 => .CommandNotSupported,
+        0x08u8 => .AddressTypeNotSupported,
+        other => fail Error.InvalidReplyCode(other),
+    }
+}
+
+/// Returns `true` if `code` is [[ReplyCode.Succeeded]].
+pub fn ReplyCode.is_ok(code: ReplyCode) -> bool {
+    code is .Succeeded
+}
+
+/// SOCKS5 client method-negotiation greeting (`VER=5, NMETHODS, METHODS`, RFC 1928 §3).
+@derive(Eq, Show)
+pub struct ClientGreeting {
+    /// Offered authentication methods (`1..=255` entries, never containing `NoAcceptable`).
+    pub methods: Vec<AuthMethod>,
+}
+
+/// Returns `true` if `greeting` offers `method`.
+pub fn ClientGreeting.contains(greeting: ClientGreeting, method: AuthMethod) -> bool {
+    for m in greeting.methods {
+        if m == method {
+            return true
+        }
+    }
+    false
+}
+
+/// SOCKS5 server method-selection message (`VER=5, METHOD`, RFC 1928 §3).
+@derive(Copy, Eq, Show)
+pub struct ServerSelection {
+    /// Selected authentication method, or [[AuthMethod.NoAcceptable]] (`0xFF`).
+    pub method: AuthMethod,
+}
+
+/// RFC 1929 username/password subnegotiation request (`VER=1, ULEN, UNAME, PLEN, PASSWD`).
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+@derive(Eq)
+pub struct UserPassRequest {
+    /// Client username (`1..=255` UTF-8 bytes).
+    pub username: str,
+    /// Client password (`1..=255` UTF-8 bytes).
+    pub password: str,
+}
+
+impl std.Show for UserPassRequest {
+    fn show(x: Self, mut s: str) {
+        s.push("UserPassRequest { username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\" }")
+    }
+}
+
+/// Validates RFC 1929 username and password lengths (`1..=255` bytes each) and constructs a
+/// [[UserPassRequest]].
+pub fn UserPassRequest.new(username: str, password: str) -> UserPassRequest fails { Error } {
+    validate_credentials(username, password)?
+    UserPassRequest {
+        username: username.clone(),
+        password: password.clone(),
+    }
+}
+
+/// Validates that both `username` and `password` are between `1` and `255` bytes per RFC 1929.
+pub fn validate_credentials(username: str, password: str) fails { Error } {
+    if username.len() == 0u64 || username.len() > MAX_CREDENTIAL_LEN {
+        fail Error.InvalidCredentials("username length must be 1..=255 bytes")
+    }
+    if password.len() == 0u64 || password.len() > MAX_CREDENTIAL_LEN {
+        fail Error.InvalidCredentials("password length must be 1..=255 bytes")
+    }
+}
+
+/// Best-effort constant-time byte-slice comparison backed by [[std.crypto.ct_eq]].
+/// Pass untrusted input as `untrusted` and the expected secret as `expected`.
+pub fn constant_time_eq(untrusted: [u8], expected: [u8]) -> bool {
+    std.crypto.ct_eq(untrusted, expected)
+}
+
+/// Verifies an RFC 1929 [[UserPassRequest]] against expected credentials using constant-time
+/// comparisons for both username and password without short-circuiting.
+pub fn verify_credentials(
+    submitted: UserPassRequest,
+    expected_username: str,
+    expected_password: str,
+) -> bool {
+    let user_ok: bool = constant_time_eq(submitted.username, expected_username)
+    let pass_ok: bool = constant_time_eq(submitted.password, expected_password)
+    user_ok && pass_ok
+}
+
+/// RFC 1929 username/password subnegotiation reply (`VER=1, STATUS`).
+@derive(Copy, Eq, Show)
+pub struct UserPassReply {
+    /// Authentication status (`0x00` = success, any non-zero value = failure).
+    pub status: u8,
+}
+
+/// Constructs a successful RFC 1929 reply (`status = 0x00`).
+pub fn UserPassReply.succeeded() -> UserPassReply {
+    UserPassReply { status: 0x00u8 }
+}
+
+/// Constructs a failed RFC 1929 reply with non-zero `status` (defaults `0` to `1`).
+pub fn UserPassReply.failed(status: u8) -> UserPassReply {
+    UserPassReply { status: if status == 0u8 { 1u8 } else { status } }
+}
+
+/// Returns `true` when `reply.status == 0x00`.
+pub fn UserPassReply.is_ok(reply: UserPassReply) -> bool {
+    reply.status == 0x00u8
+}
+
+/// SOCKS5 client command request (`VER=5, CMD, RSV=0, ATYP, DST.ADDR, DST.PORT`, RFC 1928 §4).
+@derive(Eq, Show)
+pub struct Request {
+    /// Requested SOCKS5 command (`Connect`, `Bind`, or `UdpAssociate`).
+    pub command: Command,
+    /// Target host and port.
+    pub target: Target,
+}
+
+/// SOCKS5 server reply (`VER=5, REP, RSV=0, ATYP, BND.ADDR, BND.PORT`, RFC 1928 §6).
+@derive(Eq, Show)
+pub struct Reply {
+    /// Reply status code (`Succeeded` or failure reason).
+    pub code: ReplyCode,
+    /// Server-bound address and port (`BND.ADDR` + `BND.PORT`).
+    pub bound: Target,
+}
+
+/// Constructs a successful [[Reply]] carrying `bound`.
+pub fn Reply.succeeded(move bound: Target) -> Reply {
+    Reply { code: .Succeeded, bound }
+}
+
+/// Constructs an error [[Reply]] with `code` and `0.0.0.0:0` as the bound address.
+pub fn Reply.error(code: ReplyCode) -> Reply {
+    Reply { code, bound: Target.unspecified_v4() }
+}
+
+/// Parsed SOCKS5 UDP relay header (`RSV=0x0000, FRAG, ATYP, DST.ADDR, DST.PORT`, RFC 1928 §7).
+@derive(Eq, Show)
+pub struct UdpHeader {
+    /// Current fragment number (`0x00` indicates a standalone unfragmented datagram).
+    pub frag: u8,
+    /// Destination (outbound) or source (inbound) address and port.
+    pub target: Target,
+}
+
+/// Returns `true` when `header.frag != 0x00` (fragmented UDP relay datagram).
+pub fn UdpHeader.is_fragmented(header: UdpHeader) -> bool {
+    header.frag != 0x00u8
+}
+
+/// Complete SOCKS5 UDP relay packet (`UdpHeader` + raw datagram payload, RFC 1928 §7).
+@derive(Eq, Show)
+pub struct UdpPacket {
+    /// Fragmentation flag/sequence number (`0x00` = standalone).
+    pub frag: u8,
+    /// Remote destination or source target.
+    pub target: Target,
+    /// Encapsulated UDP payload bytes.
+    pub payload: Vec<u8>,
+}

@@ -1,0 +1,402 @@
+/// Pure Sans-I/O wire encoders and incremental streaming decoders for SOCKS5 (RFC 1928) and
+/// Username/Password Authentication (RFC 1929), including UDP relay header framing.
+namespace socks
+
+// ---------------------------------------------------------------------------
+// Internal target encoding / incremental decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_target_bytes(mut out: std.bytes.Bytes, target: Target) fails { Error } {
+    match target.addr {
+        .Ipv4(octs) => {
+            out.push_byte(ATYP_IPV4)
+            out.push_bytes(octs)
+        }
+        .Ipv6(octs) => {
+            out.push_byte(ATYP_IPV6)
+            out.push_bytes(octs)
+        }
+        .Domain(host) => {
+            validate_domain(host)?
+            out.push_byte(ATYP_DOMAIN)
+            out.push_byte(host.len().to_u8())
+            out.push_str(host)
+        }
+    }
+    out.push_u16_be(target.port)
+}
+
+priv fn decode_target_at(data: [u8], offset: u64) -> DecodeStatus<Target> fails { Error } {
+    let n: u64 = data.len()
+    if n <= offset {
+        // Minimum target is ATYP(1) + IPv4(4) + PORT(2) = 7? Actually Domain len 1 is 1+1+1+2 = 5.
+        return .Incomplete(offset + 5u64 - n)
+    }
+    let atyp: u8 = data[offset]
+    match atyp {
+        0x01u8 => {
+            let total: u64 = offset + 7u64
+            if n < total {
+                return .Incomplete(total - n)
+            }
+            let octs: [u8; 4] = [
+                data[offset + 1u64],
+                data[offset + 2u64],
+                data[offset + 3u64],
+                data[offset + 4u64],
+            ]
+            let port: u16 = std.bytes.load_u16_be(data, offset + 5u64)
+            .Complete(Target { addr: .Ipv4(octs), port }, total)
+        }
+        0x04u8 => {
+            let total: u64 = offset + 19u64
+            if n < total {
+                return .Incomplete(total - n)
+            }
+            let octs: [u8; 16] = [
+                data[offset + 1u64],
+                data[offset + 2u64],
+                data[offset + 3u64],
+                data[offset + 4u64],
+                data[offset + 5u64],
+                data[offset + 6u64],
+                data[offset + 7u64],
+                data[offset + 8u64],
+                data[offset + 9u64],
+                data[offset + 10u64],
+                data[offset + 11u64],
+                data[offset + 12u64],
+                data[offset + 13u64],
+                data[offset + 14u64],
+                data[offset + 15u64],
+                data[offset + 16u64],
+            ]
+            let port: u16 = std.bytes.load_u16_be(data, offset + 17u64)
+            .Complete(Target { addr: .Ipv6(octs), port }, total)
+        }
+        0x03u8 => {
+            if n < offset + 2u64 {
+                return .Incomplete(offset + 5u64 - n)
+            }
+            let dlen: u64 = data[offset + 1u64].to_u64()
+            if dlen == 0u64 {
+                fail Error.InvalidDomain("domain length byte must be >= 1")
+            }
+            let total: u64 = offset + 2u64 + dlen + 2u64
+            if n < total {
+                return .Incomplete(total - n)
+            }
+            let domain_start: u64 = offset + 2u64
+            let domain_end: u64 = domain_start + dlen
+            let host: str = try {
+                std.text.from_utf8_slice(data[domain_start..domain_end])?
+            } catch {
+                std.Malformed { .. } => fail Error.InvalidDomain("domain is not valid UTF-8"),
+            }
+            validate_domain(host)?
+            let port: u16 = std.bytes.load_u16_be(data, domain_end)
+            .Complete(Target { addr: .Domain(host), port }, total)
+        }
+        other => fail Error.InvalidAddressType(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method negotiation (RFC 1928 §3)
+// ---------------------------------------------------------------------------
+
+/// Encodes a SOCKS5 [[ClientGreeting]] (`VER=5, NMETHODS, METHODS`).
+pub fn encode_client_greeting(greeting: ClientGreeting) -> Vec<u8> fails { Error } {
+    let count: u64 = greeting.methods.len()
+    if count == 0u64 {
+        fail Error.InvalidMethodList("client greeting must offer at least one method")
+    }
+    if count > 255u64 {
+        fail Error.InvalidMethodList("client greeting cannot offer more than 255 methods")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + count)
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(count.to_u8())
+    for m in greeting.methods {
+        if m is .NoAcceptable {
+            fail Error.InvalidMethodList("client greeting must not offer NoAcceptable (0xFF)")
+        }
+        out.push_byte(m.to_byte())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes a SOCKS5 [[ClientGreeting]] from `data`.
+pub fn decode_client_greeting(data: [u8]) -> DecodeStatus<ClientGreeting> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(3u64)
+    }
+    if data[0] != SOCKS5_VERSION {
+        fail Error.InvalidVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(2u64)
+    }
+    let count: u64 = data[1].to_u64()
+    if count == 0u64 {
+        fail Error.InvalidMethodList("client greeting NMETHODS must be >= 1")
+    }
+    let total: u64 = 2u64 + count
+    if n < total {
+        return .Incomplete(total - n)
+    }
+    let methods: Vec<AuthMethod> = Vec.with_capacity<AuthMethod>(count)
+    for i in 0u64..count {
+        let m: AuthMethod = AuthMethod.from_byte(data[2u64 + i])
+        if m is .NoAcceptable {
+            fail Error.InvalidMethodList("client greeting must not offer NoAcceptable (0xFF)")
+        }
+        methods.push(m)
+    }
+    .Complete(ClientGreeting { methods }, total)
+}
+
+/// Encodes a SOCKS5 [[ServerSelection]] (`VER=5, METHOD`).
+pub fn encode_server_selection(selection: ServerSelection) -> Vec<u8> {
+    [SOCKS5_VERSION, selection.method.to_byte()]
+}
+
+/// Incrementally decodes a SOCKS5 [[ServerSelection]] from `data`.
+pub fn decode_server_selection(data: [u8]) -> DecodeStatus<ServerSelection> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(2u64)
+    }
+    if data[0] != SOCKS5_VERSION {
+        fail Error.InvalidVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(1u64)
+    }
+    .Complete(ServerSelection { method: AuthMethod.from_byte(data[1]) }, 2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Username/Password subnegotiation (RFC 1929)
+// ---------------------------------------------------------------------------
+
+/// Encodes an RFC 1929 [[UserPassRequest]] (`VER=1, ULEN, UNAME, PLEN, PASSWD`).
+pub fn encode_user_pass_request(req: UserPassRequest) -> Vec<u8> fails { Error } {
+    validate_credentials(req.username, req.password)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64 + req.username.len() + req.password.len())
+    out.push_byte(AUTH_SUBNEG_VERSION)
+    out.push_byte(req.username.len().to_u8())
+    out.push_str(req.username)
+    out.push_byte(req.password.len().to_u8())
+    out.push_str(req.password)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes an RFC 1929 [[UserPassRequest]] from `data`.
+pub fn decode_user_pass_request(data: [u8]) -> DecodeStatus<UserPassRequest> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(5u64)
+    }
+    if data[0] != AUTH_SUBNEG_VERSION {
+        fail Error.InvalidAuthVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(4u64)
+    }
+    let ulen: u64 = data[1].to_u64()
+    if ulen == 0u64 {
+        fail Error.InvalidCredentials("username length must be 1..=255 bytes")
+    }
+    let plen_off: u64 = 2u64 + ulen
+    if n <= plen_off {
+        return .Incomplete(plen_off + 2u64 - n)
+    }
+    let plen: u64 = data[plen_off].to_u64()
+    if plen == 0u64 {
+        fail Error.InvalidCredentials("password length must be 1..=255 bytes")
+    }
+    let total: u64 = plen_off + 1u64 + plen
+    if n < total {
+        return .Incomplete(total - n)
+    }
+    let username: str = try {
+        std.text.from_utf8_slice(data[2u64..plen_off])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidCredentials("username is not valid UTF-8"),
+    }
+    let password: str = try {
+        std.text.from_utf8_slice(data[(plen_off + 1u64)..total])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidCredentials("password is not valid UTF-8"),
+    }
+    .Complete(UserPassRequest { username, password }, total)
+}
+
+/// Encodes an RFC 1929 [[UserPassReply]] (`VER=1, STATUS`).
+pub fn encode_user_pass_reply(reply: UserPassReply) -> Vec<u8> {
+    [AUTH_SUBNEG_VERSION, reply.status]
+}
+
+/// Incrementally decodes an RFC 1929 [[UserPassReply]] from `data`.
+pub fn decode_user_pass_reply(data: [u8]) -> DecodeStatus<UserPassReply> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(2u64)
+    }
+    if data[0] != AUTH_SUBNEG_VERSION {
+        fail Error.InvalidAuthVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(1u64)
+    }
+    .Complete(UserPassReply { status: data[1] }, 2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Request & Reply framing (RFC 1928 §4 & §6)
+// ---------------------------------------------------------------------------
+
+/// Encodes a SOCKS5 [[Request]] (`VER=5, CMD, RSV=0, ATYP, DST.ADDR, DST.PORT`).
+pub fn encode_request(req: Request) -> Vec<u8> fails { Error } {
+    let cap: u64 = 3u64 + req.target.addr.wire_len() + 2u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(req.command.to_byte())
+    out.push_byte(0x00u8)
+    push_target_bytes(mut out, req.target)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes a SOCKS5 [[Request]] from `data`.
+pub fn decode_request(data: [u8]) -> DecodeStatus<Request> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(8u64)
+    }
+    if data[0] != SOCKS5_VERSION {
+        fail Error.InvalidVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(7u64)
+    }
+    let command: Command = Command.from_byte(data[1])?
+    if n < 3u64 {
+        return .Incomplete(6u64)
+    }
+    if data[2] != 0x00u8 {
+        fail Error.InvalidReserved(data[2].to_u16())
+    }
+    match decode_target_at(data, 3u64)? {
+        .Incomplete(need) => .Incomplete(need),
+        .Complete(target, consumed) => .Complete(Request { command, target }, consumed),
+    }
+}
+
+/// Encodes a SOCKS5 [[Reply]] (`VER=5, REP, RSV=0, ATYP, BND.ADDR, BND.PORT`).
+pub fn encode_reply(reply: Reply) -> Vec<u8> fails { Error } {
+    let cap: u64 = 3u64 + reply.bound.addr.wire_len() + 2u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(SOCKS5_VERSION)
+    out.push_byte(reply.code.to_byte())
+    out.push_byte(0x00u8)
+    push_target_bytes(mut out, reply.bound)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes a SOCKS5 [[Reply]] from `data`.
+pub fn decode_reply(data: [u8]) -> DecodeStatus<Reply> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(8u64)
+    }
+    if data[0] != SOCKS5_VERSION {
+        fail Error.InvalidVersion(data[0])
+    }
+    if n < 2u64 {
+        return .Incomplete(7u64)
+    }
+    let code: ReplyCode = ReplyCode.from_byte(data[1])?
+    if n < 3u64 {
+        return .Incomplete(6u64)
+    }
+    if data[2] != 0x00u8 {
+        fail Error.InvalidReserved(data[2].to_u16())
+    }
+    match decode_target_at(data, 3u64)? {
+        .Incomplete(need) => .Incomplete(need),
+        .Complete(bound, consumed) => .Complete(Reply { code, bound }, consumed),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP relay header & datagram framing (RFC 1928 §7)
+// ---------------------------------------------------------------------------
+
+/// Encodes a SOCKS5 UDP relay header (`RSV=0x0000, FRAG, ATYP, DST.ADDR, DST.PORT`).
+pub fn encode_udp_header(header: UdpHeader) -> Vec<u8> fails { Error } {
+    let cap: u64 = 3u64 + header.target.addr.wire_len() + 2u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_u16_be(0x0000u16)
+    out.push_byte(header.frag)
+    push_target_bytes(mut out, header.target)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes a SOCKS5 UDP relay header from `data`, returning the exact header length
+/// so the caller can slice `data[consumed..]` as the datagram payload without copying.
+pub fn decode_udp_header(data: [u8]) -> DecodeStatus<UdpHeader> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(8u64)
+    }
+    if data[0] != 0x00u8 {
+        fail Error.InvalidReserved(data[0].to_u16() << 8u16)
+    }
+    if n < 2u64 {
+        return .Incomplete(7u64)
+    }
+    let rsv: u16 = std.bytes.load_u16_be(data, 0u64)
+    if rsv != 0x0000u16 {
+        fail Error.InvalidReserved(rsv)
+    }
+    if n < 3u64 {
+        return .Incomplete(6u64)
+    }
+    let frag: u8 = data[2]
+    match decode_target_at(data, 3u64)? {
+        .Incomplete(need) => .Incomplete(need),
+        .Complete(target, consumed) => .Complete(UdpHeader { frag, target }, consumed),
+    }
+}
+
+/// Encodes a complete SOCKS5 UDP relay datagram (`RSV=0x0000, FRAG, ATYP, DST.ADDR, DST.PORT, DATA`).
+pub fn encode_udp_packet(packet: UdpPacket) -> Vec<u8> fails { Error } {
+    let cap: u64 = 3u64 + packet.target.addr.wire_len() + 2u64 + packet.payload.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_u16_be(0x0000u16)
+    out.push_byte(packet.frag)
+    push_target_bytes(mut out, packet.target)?
+    out.push_bytes(packet.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a complete SOCKS5 UDP relay datagram (`UdpHeader` + trailing payload bytes).
+pub fn decode_udp_packet(data: [u8]) -> UdpPacket fails { Error } {
+    match decode_udp_header(data)? {
+        .Incomplete(_) => fail Error.InvalidUdpPacket("truncated SOCKS5 UDP relay header"),
+        .Complete(header, consumed) => {
+            let payload_len: u64 = data.len() - consumed
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+            if payload_len > 0u64 {
+                out.push_bytes(data[consumed..data.len()])
+            }
+            UdpPacket {
+                frag: header.frag,
+                target: header.target,
+                payload: std.bytes.Bytes.into_vec(move out),
+            }
+        }
+    }
+}

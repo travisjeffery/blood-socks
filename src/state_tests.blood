@@ -1,0 +1,363 @@
+/// Unit tests for Sans-I/O `Socks5ClientHandshake` and `Socks5ServerHandshake` state machines.
+namespace socks
+
+priv fn feed_client_byte_by_byte(
+    mut client: Socks5ClientHandshake,
+    wire: [u8],
+) -> ClientEvent fails { Error } {
+    if wire.len() == 0u64 {
+        return client.feed(wire)?
+    }
+    let last: ClientEvent = .NeedMore(1u64)
+    for i in 0u64..wire.len() {
+        last = client.feed(wire[i..(i + 1u64)])?
+        if last is .Established(_) {
+            // Feed any remaining bytes into rx? No, caller shouldn't pass past reply unless testing coalescing.
+            break
+        }
+    }
+    last
+}
+
+priv fn feed_server_byte_by_byte(
+    mut server: Socks5ServerHandshake,
+    wire: [u8],
+) -> ServerEvent fails { Error } {
+    if wire.len() == 0u64 {
+        return server.feed(wire)?
+    }
+    let last: ServerEvent = .NeedMore(1u64)
+    for i in 0u64..wire.len() {
+        last = server.feed(wire[i..(i + 1u64)])?
+        if (last is .Authenticate(_)) || (last is .RequestReady(_)) {
+            break
+        }
+    }
+    last
+}
+
+test "socks5 state: full NoAuth CONNECT handshake with 1-byte trickle chunks" {
+    let target: Target = Target.new(TargetAddr.domain("example.com")?, 443u16)
+    let bound: Target = Target.new(TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 49152u16)
+
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target.clone(), .NoAuth)?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    assert client.phase() == .AwaitMethodSelection
+    assert server.phase() == .AwaitGreeting
+    assert client.wants_write()
+
+    // 1. Client -> Server: greeting
+    let c2s_1: Vec<u8> = client.drain_tx()
+    assert !client.wants_write()
+    let sev1: ServerEvent = feed_server_byte_by_byte(mut server, c2s_1.view_of())?
+    assert sev1 == .SendReady
+    assert server.phase() == .AwaitRequest
+    assert server.selected_method() == .Some(.NoAuth)
+
+    // 2. Server -> Client: selection
+    let s2c_1: Vec<u8> = server.drain_tx()
+    let cev1: ClientEvent = feed_client_byte_by_byte(mut client, s2c_1.view_of())?
+    assert cev1 == .SendReady
+    assert client.phase() == .AwaitReply
+    assert client.selected_method() == .Some(.NoAuth)
+
+    // 3. Client -> Server: request
+    let c2s_2: Vec<u8> = client.drain_tx()
+    let sev2: ServerEvent = feed_server_byte_by_byte(mut server, c2s_2.view_of())?
+    assert sev2 == .RequestReady(Request { command: .Connect, target: target.clone() })
+    assert server.phase() == .AwaitRequestDecision
+
+    // 4. Server accepts request -> Client receives reply
+    server.accept_request(bound.clone())?
+    assert server.phase() == .Established
+    let s2c_2: Vec<u8> = server.drain_tx()
+    let cev2: ClientEvent = feed_client_byte_by_byte(mut client, s2c_2.view_of())?
+    assert cev2 == .Established(Reply.succeeded(bound))
+    assert client.phase() == .Established
+    assert client.take_leftover().len() == 0u64
+    assert server.take_leftover().len() == 0u64
+}
+
+test "socks5 state: full RFC 1929 UsernamePassword handshake with 1-byte trickle" {
+    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::42")?
+    let target: Target = Target.new(TargetAddr.from_ipv6(v6), 8443u16)
+    let bound: Target = Target.new(TargetAddr.ipv4(10u8, 0u8, 0u8, 1u8), 55000u16)
+
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(
+        .Connect,
+        target.clone(),
+        .UsernamePassword { username: "alice", password: "s3cr3t:value", allow_no_auth: true },
+    )?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.PreferUsernamePassword)
+
+    // Greeting -> server prefers UsernamePassword over NoAuth
+    let sev1: ServerEvent = feed_server_byte_by_byte(mut server, client.drain_tx().view_of())?
+    assert sev1 == .SendReady
+    assert server.phase() == .AwaitAuth
+    assert server.selected_method() == .Some(.UsernamePassword)
+
+    // Selection -> client sends RFC 1929 credentials
+    let cev1: ClientEvent = feed_client_byte_by_byte(mut client, server.drain_tx().view_of())?
+    assert cev1 == .SendReady
+    assert client.phase() == .AwaitAuthReply
+    assert client.selected_method() == .Some(.UsernamePassword)
+
+    // Credentials -> server emits Authenticate
+    let sev2: ServerEvent = feed_server_byte_by_byte(mut server, client.drain_tx().view_of())?
+    match sev2 {
+        .Authenticate(creds) => {
+            assert verify_credentials(creds, "alice", "s3cr3t:value")
+        }
+        _ => assert false,
+    }
+    assert server.phase() == .AwaitAuthDecision
+    server.accept_auth()?
+    assert server.phase() == .AwaitRequest
+
+    // Auth reply -> client sends CONNECT request
+    let cev2: ClientEvent = feed_client_byte_by_byte(mut client, server.drain_tx().view_of())?
+    assert cev2 == .SendReady
+    assert client.phase() == .AwaitReply
+
+    // Request -> server accepts -> client established
+    let sev3: ServerEvent = feed_server_byte_by_byte(mut server, client.drain_tx().view_of())?
+    assert sev3 == .RequestReady(Request { command: .Connect, target })
+    server.accept_request(bound.clone())?
+    let cev3: ClientEvent = feed_client_byte_by_byte(mut client, server.drain_tx().view_of())?
+    assert cev3 == .Established(Reply.succeeded(bound))
+    assert client.phase() == .Established
+    assert server.phase() == .Established
+}
+
+test "socks5 state: PreferUsernamePassword falls back to NoAuth when client only offers NoAuth" {
+    let target: Target = Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 9u8), 80u16)
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target.clone(), .NoAuth)?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.PreferUsernamePassword)
+
+    let sev1: ServerEvent = server.feed(client.drain_tx().view_of())?
+    assert sev1 == .SendReady
+    assert server.selected_method() == .Some(.NoAuth)
+    assert server.phase() == .AwaitRequest
+
+    let cev1: ClientEvent = client.feed(server.drain_tx().view_of())?
+    assert cev1 == .SendReady
+    let sev2: ServerEvent = server.feed(client.drain_tx().view_of())?
+    assert sev2 == .RequestReady(Request { command: .Connect, target })
+}
+
+test "socks5 state: no acceptable method queues 0x05 0xFF rejection frame before failing" {
+    let target: Target = Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 1u8), 80u16)
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target, .NoAuth)?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.RequireUsernamePassword)
+
+    let sres: Result<ServerEvent, Error> = try {
+        .Ok(server.feed(client.drain_tx().view_of())?)
+    } catch { e => .Err(e) }
+    assert sres == .Err(.NoAcceptableMethod)
+    assert server.phase() == .Failed
+    assert server.wants_write()
+
+    let rej_wire: Vec<u8> = server.drain_tx()
+    assert rej_wire.view_of().eq([0x05u8, 0xFFu8])
+
+    let cres: Result<ClientEvent, Error> = try {
+        .Ok(client.feed(rej_wire.view_of())?)
+    } catch { e => .Err(e) }
+    assert cres == .Err(.NoAcceptableMethod)
+    assert client.phase() == .Failed
+}
+
+test "socks5 state: client rejects server auth downgrade when allow_no_auth is false" {
+    let target: Target = Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 1u8), 443u16)
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(
+        .Connect,
+        target,
+        .UsernamePassword { username: "alice", password: "secret", allow_no_auth: false },
+    )?
+    let _ = client.drain_tx()
+
+    // Rogue server responds with NoAuth (0x00) even though client only offered UsernamePassword
+    let res: Result<ClientEvent, Error> = try {
+        .Ok(client.feed([0x05u8, 0x00u8])?)
+    } catch { e => .Err(e) }
+    assert res == .Err(.NoAcceptableMethod)
+    assert client.phase() == .Failed
+
+    // Also reject unoffered GSSAPI (0x01)
+    let client2: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, Target.unspecified_v4(), .NoAuth)?
+    let _ = client2.drain_tx()
+    let res2: Result<ClientEvent, Error> = try {
+        .Ok(client2.feed([0x05u8, 0x01u8])?)
+    } catch { e => .Err(e) }
+    assert res2 == .Err(.NoAcceptableMethod)
+    assert client2.phase() == .Failed
+}
+
+test "socks5 state: auth rejection and request rejection propagate exact status codes" {
+    // 1. Auth rejection
+    let target: Target = Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 5u8), 22u16)
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(
+        .Connect,
+        target.clone(),
+        .UsernamePassword { username: "mallory", password: "bad" },
+    )?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.RequireUsernamePassword)
+    let _ = server.feed(client.drain_tx().view_of())?
+    let _ = client.feed(server.drain_tx().view_of())?
+    assert server.feed(client.drain_tx().view_of())? is .Authenticate(_)
+    server.reject_auth(0x07u8)?
+    assert server.phase() == .Failed
+
+    let cres: Result<ClientEvent, Error> = try {
+        .Ok(client.feed(server.drain_tx().view_of())?)
+    } catch { e => .Err(e) }
+    assert cres == .Err(.AuthenticationFailed(0x07u8))
+    assert client.phase() == .Failed
+
+    // 2. Request rejection
+    let c2: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target.clone(), .NoAuth)?
+    let s2: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    let _ = s2.feed(c2.drain_tx().view_of())?
+    let _ = c2.feed(s2.drain_tx().view_of())?
+    assert s2.feed(c2.drain_tx().view_of())? is .RequestReady(_)
+    s2.reject_request(.ConnectionRefused)?
+    assert s2.phase() == .Failed
+
+    let c2res: Result<ClientEvent, Error> = try {
+        .Ok(c2.feed(s2.drain_tx().view_of())?)
+    } catch { e => .Err(e) }
+    assert c2res == .Err(.RequestRejected(.ConnectionRefused))
+    assert c2.phase() == .Failed
+
+    // 3. reject_request(.Succeeded) normalizes to GeneralFailure
+    let c3: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target, .NoAuth)?
+    let s3: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    let _ = s3.feed(c3.drain_tx().view_of())?
+    let _ = c3.feed(s3.drain_tx().view_of())?
+    let _ = s3.feed(c3.drain_tx().view_of())?
+    s3.reject_request(.Succeeded)?
+    let c3res: Result<ClientEvent, Error> = try {
+        .Ok(c3.feed(s3.drain_tx().view_of())?)
+    } catch { e => .Err(e) }
+    assert c3res == .Err(.RequestRejected(.GeneralFailure))
+}
+
+test "socks5 state: pipelined frames and coalesced trailing application bytes are preserved" {
+    let target: Target = Target.new(TargetAddr.ipv4(198u8, 51u8, 100u8, 7u8), 9000u16)
+    let bound: Target = Target.new(TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 1080u16)
+
+    // Client pipelines greeting + request + application bytes in one TCP chunk
+    let pipelined: std.bytes.Bytes = std.bytes.Bytes.new()
+    pipelined.push_bytes(encode_client_greeting(ClientGreeting { methods: [.NoAuth] })?.view_of())
+    pipelined.push_bytes(encode_request(Request { command: .Connect, target: target.clone() })?.view_of())
+    pipelined.push_str("EARLY-CLIENT-DATA")
+
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    let sev: ServerEvent = server.feed(pipelined.view_of())?
+    assert sev == .RequestReady(Request { command: .Connect, target: target.clone() })
+    // Server still queued ServerSelection in tx before RequestReady returned
+    assert server.wants_write()
+    let sel_bytes: Vec<u8> = server.drain_tx()
+    assert sel_bytes.view_of().eq([0x05u8, 0x00u8])
+    server.accept_request(bound.clone())?
+    assert server.leftover().eq(b"EARLY-CLIENT-DATA")
+    assert server.take_leftover().view_of().eq(b"EARLY-CLIENT-DATA")
+    assert server.take_leftover().len() == 0u64
+
+    // Server coalesces Reply + application banner into one chunk for the client
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, target, .NoAuth)?
+    let _ = client.drain_tx()
+    let _ = client.feed(sel_bytes.view_of())?
+    let _ = client.drain_tx()
+
+    let coalesced: std.bytes.Bytes = std.bytes.Bytes.from_vec(server.drain_tx())
+    coalesced.push_str("SSH-2.0-OpenSSH")
+    let cev: ClientEvent = client.feed(coalesced.view_of())?
+    assert cev == .Established(Reply.succeeded(bound))
+    assert client.leftover().eq(b"SSH-2.0-OpenSSH")
+    assert client.take_leftover().view_of().eq(b"SSH-2.0-OpenSSH")
+}
+
+test "socks5 state: BIND two-reply flow and UDP ASSOCIATE command" {
+    // 1. BIND two-reply flow (RFC 1928 §6)
+    let dst: Target = Target.new(TargetAddr.ipv4(203u8, 0u8, 113u8, 10u8), 21u16)
+    let listen_bound: Target = Target.new(TargetAddr.ipv4(198u8, 51u8, 100u8, 1u8), 40001u16)
+    let peer_bound: Target = Target.new(TargetAddr.ipv4(203u8, 0u8, 113u8, 10u8), 51234u16)
+
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(.Bind, dst.clone(), .NoAuth)?
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    let _ = server.feed(client.drain_tx().view_of())?
+    let _ = client.feed(server.drain_tx().view_of())?
+    assert server.feed(client.drain_tx().view_of())? == .RequestReady(Request { command: .Bind, target: dst })
+    server.accept_request(listen_bound.clone())?
+
+    // Coalesce first reply + second reply + initial FTP payload
+    let stream: std.bytes.Bytes = std.bytes.Bytes.from_vec(server.drain_tx())
+    stream.push_bytes(encode_reply(Reply.succeeded(peer_bound.clone()))?.view_of())
+    stream.push_str("220 FTP ready\r\n")
+
+    let ev1: ClientEvent = client.feed(stream.view_of())?
+    assert ev1 == .Established(Reply.succeeded(listen_bound))
+    let rest: Vec<u8> = client.take_leftover()
+    match decode_reply(rest.view_of())? {
+        .Complete(rep2, consumed) => {
+            assert rep2 == Reply.succeeded(peer_bound)
+            assert rest.view_of()[consumed..rest.len()].eq(b"220 FTP ready\r\n")
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // 2. UDP ASSOCIATE
+    let uclient: Socks5ClientHandshake = Socks5ClientHandshake.new(.UdpAssociate, Target.unspecified_v4(), .NoAuth)?
+    let userver: Socks5ServerHandshake = Socks5ServerHandshake.new(.NoAuth)
+    let _ = userver.feed(uclient.drain_tx().view_of())?
+    let _ = uclient.feed(userver.drain_tx().view_of())?
+    assert userver.feed(uclient.drain_tx().view_of())? == .RequestReady(Request {
+        command: .UdpAssociate,
+        target: Target.unspecified_v4(),
+    })
+    let relay: Target = Target.new(TargetAddr.ipv4(198u8, 51u8, 100u8, 5u8), 1081u16)
+    userver.accept_request(relay.clone())?
+    assert uclient.feed(userver.drain_tx().view_of())? == .Established(Reply.succeeded(relay))
+}
+
+test "socks5 state: invalid phase calls return Error.InvalidState" {
+    let target: Target = Target.new(TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 80u16)
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(.RequireUsernamePassword)
+
+    // Calling decision methods before receiving greeting/auth/request fails
+    let r1: Result<(), Error> = try { server.accept_auth()?; .Ok(()) } catch { e => .Err(e) }
+    assert r1 is .Err(.InvalidState(_))
+    let r2: Result<(), Error> = try { server.reject_auth(1u8)?; .Ok(()) } catch { e => .Err(e) }
+    assert r2 is .Err(.InvalidState(_))
+    let r3: Result<(), Error> = try { server.accept_request(target.clone())?; .Ok(()) } catch { e => .Err(e) }
+    assert r3 is .Err(.InvalidState(_))
+    let r4: Result<(), Error> = try { server.reject_request(.GeneralFailure)?; .Ok(()) } catch { e => .Err(e) }
+    assert r4 is .Err(.InvalidState(_))
+
+    // Feeding while awaiting auth decision fails
+    let client: Socks5ClientHandshake = Socks5ClientHandshake.new(
+        .Connect,
+        target.clone(),
+        .UsernamePassword { username: "u", password: "p" },
+    )?
+    let _ = server.feed(client.drain_tx().view_of())?
+    let _ = client.feed(server.drain_tx().view_of())?
+    let _ = server.feed(client.drain_tx().view_of())?
+    let r5: Result<ServerEvent, Error> = try { .Ok(server.feed([0x05u8])?) } catch { e => .Err(e) }
+    assert r5 is .Err(.InvalidState(_))
+
+    // Finish handshake and confirm feeding after Established fails on both sides
+    server.accept_auth()?
+    let _ = client.feed(server.drain_tx().view_of())?
+    let _ = server.feed(client.drain_tx().view_of())?
+    let r6: Result<ServerEvent, Error> = try { .Ok(server.feed([0x00u8])?) } catch { e => .Err(e) }
+    assert r6 is .Err(.InvalidState(_))
+    server.accept_request(target)?
+    let _ = client.feed(server.drain_tx().view_of())?
+
+    let r7: Result<ClientEvent, Error> = try { .Ok(client.feed([0x00u8])?) } catch { e => .Err(e) }
+    assert r7 is .Err(.InvalidState(_))
+    let r8: Result<ServerEvent, Error> = try { .Ok(server.feed([0x00u8])?) } catch { e => .Err(e) }
+    assert r8 is .Err(.InvalidState(_))
+}

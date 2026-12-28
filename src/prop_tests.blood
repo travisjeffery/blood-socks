@@ -1,0 +1,879 @@
+/// Property-based verification tests and exhaustive state-space model checking (`pkg/verify`)
+/// for `socks`, `socks.proxy_proto`, and `socks.http_connect`.
+namespace socks
+
+priv fn draw_bytes(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.uint_span(min_len, max_len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+priv fn draw_ascii_word(mut t: std.Tape, min_len: u64, max_len: u64, allow_colon: bool) -> str {
+    let alpha: [u8; 39] = b"abcdefghijklmnopqrstuvwxyz0123456789-_."
+    let n: u64 = t.uint_span(min_len, max_len)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        if allow_colon && i > 0u64 && t.pick(8u64) == 0u64 {
+            buf.push_byte(':')
+        } else {
+            let idx: u64 = t.pick(39u64)
+            buf.push_byte(alpha[idx])
+        }
+    }
+    buf.to_str() ?? "a"
+}
+
+priv fn draw_domain_name(mut t: std.Tape) -> str {
+    // Prefix with a letter so it is never parsed as an IPv4 literal in HTTP CONNECT round-trips.
+    let body: str = draw_ascii_word(mut t, 1u64, 24u64, false)
+    "h${body}"
+}
+
+priv fn draw_ipv4(mut t: std.Tape) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()])
+}
+
+priv fn draw_ipv6(mut t: std.Tape) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.from_octets([
+        t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+        t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+        t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+        t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+    ])
+}
+
+priv fn draw_target(mut t: std.Tape) -> Target {
+    let kind: u64 = t.pick(3u64)
+    let port: u16 = t.draw<u16>()
+    let addr: TargetAddr = if kind == 0u64 {
+        TargetAddr.from_ipv4(draw_ipv4(mut t))
+    } else if kind == 1u64 {
+        TargetAddr.from_ipv6(draw_ipv6(mut t))
+    } else {
+        .Domain(draw_domain_name(mut t))
+    }
+    Target { addr, port }
+}
+
+priv fn draw_command(mut t: std.Tape) -> Command {
+    match t.pick(3u64) {
+        0u64 => .Connect,
+        1u64 => .Bind,
+        _ => .UdpAssociate,
+    }
+}
+
+priv fn draw_reply_code(mut t: std.Tape) -> ReplyCode {
+    match t.pick(9u64) {
+        0u64 => .Succeeded,
+        1u64 => .GeneralFailure,
+        2u64 => .NotAllowed,
+        3u64 => .NetworkUnreachable,
+        4u64 => .HostUnreachable,
+        5u64 => .ConnectionRefused,
+        6u64 => .TtlExpired,
+        7u64 => .CommandNotSupported,
+        _ => .AddressTypeNotSupported,
+    }
+}
+
+priv fn draw_auth_method_non_ff(mut t: std.Tape) -> AuthMethod {
+    match t.pick(5u64) {
+        0u64 => .NoAuth,
+        1u64 => .GssApi,
+        2u64 => .UsernamePassword,
+        3u64 => .Other(0x80u8),
+        _ => .Other(0xFEu8),
+    }
+}
+
+test "verify: SOCKS5 wire codecs round-trip with trailing bytes and incremental prefix checks" {
+    verify.property(seed: 101u64, trials: 200u64) { mut t =>
+        let tail: Vec<u8> = draw_bytes(mut t, 0u64, 16u64)
+
+        // 1. ClientGreeting
+        let mcount: u64 = t.uint_span(1u64, 8u64)
+        let methods: Vec<AuthMethod> = Vec.with_capacity<AuthMethod>(mcount)
+        for _ in 0u64..mcount {
+            methods.push(draw_auth_method_non_ff(mut t))
+        }
+        let greeting: ClientGreeting = ClientGreeting { methods }
+        let g_res: Result<bool, Error> = try {
+            let wire: Vec<u8> = encode_client_greeting(greeting)?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+            buf.push_bytes(tail.view_of())
+            let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+            let inc_ok: bool = decode_client_greeting(buf.view_of()[0u64..cut])? is .Incomplete(_)
+            let full_ok: bool = decode_client_greeting(buf.view_of())? == .Complete(greeting, wire.len())
+            .Ok(inc_ok && full_ok)
+        } catch { e => .Err(e) }
+
+        // 2. UserPassRequest
+        let ureq: UserPassRequest = UserPassRequest {
+            username: draw_ascii_word(mut t, 1u64, 32u64, true),
+            password: draw_ascii_word(mut t, 1u64, 32u64, true),
+        }
+        let u_res: Result<bool, Error> = try {
+            let wire: Vec<u8> = encode_user_pass_request(ureq)?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+            buf.push_bytes(tail.view_of())
+            let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+            let inc_ok: bool = decode_user_pass_request(buf.view_of()[0u64..cut])? is .Incomplete(_)
+            let full_ok: bool = decode_user_pass_request(buf.view_of())? == .Complete(ureq, wire.len())
+            .Ok(inc_ok && full_ok)
+        } catch { e => .Err(e) }
+
+        // 3. Request & Reply
+        let req: Request = Request { command: draw_command(mut t), target: draw_target(mut t) }
+        let rep: Reply = Reply { code: draw_reply_code(mut t), bound: draw_target(mut t) }
+        let rr_res: Result<bool, Error> = try {
+            let wreq: Vec<u8> = encode_request(req)?
+            let breq: std.bytes.Bytes = std.bytes.Bytes.from_vec(wreq.clone())
+            breq.push_bytes(tail.view_of())
+            let cut1: u64 = t.uint_span(0u64, wreq.len() - 1u64)
+            let req_ok: bool = (decode_request(breq.view_of()[0u64..cut1])? is .Incomplete(_))
+                && (decode_request(breq.view_of())? == .Complete(req, wreq.len()))
+
+            let wrep: Vec<u8> = encode_reply(rep)?
+            let brep: std.bytes.Bytes = std.bytes.Bytes.from_vec(wrep.clone())
+            brep.push_bytes(tail.view_of())
+            let cut2: u64 = t.uint_span(0u64, wrep.len() - 1u64)
+            let rep_ok: bool = (decode_reply(brep.view_of()[0u64..cut2])? is .Incomplete(_))
+                && (decode_reply(brep.view_of())? == .Complete(rep, wrep.len()))
+            .Ok(req_ok && rep_ok)
+        } catch { e => .Err(e) }
+
+        // 4. UdpPacket
+        let pkt: UdpPacket = UdpPacket {
+            frag: t.draw<u8>(),
+            target: draw_target(mut t),
+            payload: draw_bytes(mut t, 0u64, 64u64),
+        }
+        let udp_res: Result<bool, Error> = try {
+            let wire: Vec<u8> = encode_udp_packet(pkt)?
+            .Ok(decode_udp_packet(wire.view_of())? == pkt)
+        } catch { e => .Err(e) }
+
+        g_res == .Ok(true) && u_res == .Ok(true) && rr_res == .Ok(true) && udp_res == .Ok(true)
+    }
+}
+
+priv fn feed_client_chunked(
+    mut client: Socks5ClientHandshake,
+    wire: [u8],
+    step: u64,
+) -> Result<ClientEvent, Error> {
+    let off: u64 = 0u64
+    let last: ClientEvent = .NeedMore(1u64)
+    while off < wire.len() {
+        let end: u64 = if off + step > wire.len() { wire.len() } else { off + step }
+        let ev: ClientEvent = try {
+            client.feed(wire[off..end])?
+        } catch { e => return .Err(e) }
+        last = ev
+        off = end
+        if last is .Established(_) {
+            break
+        }
+    }
+    .Ok(last)
+}
+
+priv fn feed_server_chunked(
+    mut server: Socks5ServerHandshake,
+    wire: [u8],
+    step: u64,
+) -> Result<ServerEvent, Error> {
+    let off: u64 = 0u64
+    let last: ServerEvent = .NeedMore(1u64)
+    while off < wire.len() {
+        let end: u64 = if off + step > wire.len() { wire.len() } else { off + step }
+        let ev: ServerEvent = try {
+            server.feed(wire[off..end])?
+        } catch { e => return .Err(e) }
+        last = ev
+        off = end
+        if (last is .Authenticate(_)) || (last is .RequestReady(_)) {
+            break
+        }
+    }
+    .Ok(last)
+}
+
+test "verify: SOCKS5 client/server handshake converges across random policies, targets, and chunking" {
+    verify.property(seed: 202u64, trials: 200u64) { mut t =>
+        let cmd: Command = draw_command(mut t)
+        let target: Target = draw_target(mut t)
+        let bound: Target = draw_target(mut t)
+        let user: str = draw_ascii_word(mut t, 1u64, 16u64, false)
+        let pass: str = draw_ascii_word(mut t, 1u64, 16u64, true)
+        let client_mode: u64 = t.pick(3u64)
+        let policy: ServerAuthPolicy = match t.pick(3u64) {
+            0u64 => .NoAuth,
+            1u64 => .RequireUsernamePassword,
+            _ => .PreferUsernamePassword,
+        }
+        let auth_accept: bool = t.pick(2u64) == 0u64
+        let req_accept: bool = t.pick(2u64) == 0u64
+        let step_c: u64 = t.uint_span(1u64, 9u64)
+        let step_s: u64 = t.uint_span(1u64, 9u64)
+        let client_leftover: Vec<u8> = draw_bytes(mut t, 0u64, 12u64)
+        let server_leftover: Vec<u8> = draw_bytes(mut t, 0u64, 12u64)
+
+        let auth: ClientAuth = if client_mode == 0u64 {
+            .NoAuth
+        } else if client_mode == 1u64 {
+            .UsernamePassword { username: user.clone(), password: pass.clone(), allow_no_auth: false }
+        } else {
+            .UsernamePassword { username: user.clone(), password: pass.clone(), allow_no_auth: true }
+        }
+
+        let client_init: Result<Socks5ClientHandshake, Error> = try {
+            .Ok(Socks5ClientHandshake.new(cmd, target.clone(), move auth)?)
+        } catch { e => .Err(e) }
+        let client: Socks5ClientHandshake = match move client_init {
+            .Ok(c) => c,
+            .Err(_) => return false,
+        }
+        let server: Socks5ServerHandshake = Socks5ServerHandshake.new(policy)
+
+        let expected_method: AuthMethod = match policy {
+            .NoAuth => if client_mode == 1u64 { .NoAcceptable } else { .NoAuth },
+            .RequireUsernamePassword => if client_mode == 0u64 { .NoAcceptable } else { .UsernamePassword },
+            .PreferUsernamePassword => if client_mode == 0u64 { .NoAuth } else { .UsernamePassword },
+        }
+
+        // Step 1: Greeting
+        let sev1: Result<ServerEvent, Error> = feed_server_chunked(mut server, client.drain_tx().view_of(), step_s)
+        if expected_method is .NoAcceptable {
+            let s_ok: bool = (sev1 == .Err(.NoAcceptableMethod)) && (server.phase() == .Failed)
+            let rej: Vec<u8> = server.drain_tx()
+            let cev1: Result<ClientEvent, Error> = feed_client_chunked(mut client, rej.view_of(), step_c)
+            return s_ok && (cev1 == .Err(.NoAcceptableMethod)) && (client.phase() == .Failed)
+        }
+        if sev1 != .Ok(.SendReady) {
+            return false
+        }
+        let cev1: Result<ClientEvent, Error> = feed_client_chunked(mut client, server.drain_tx().view_of(), step_c)
+        if cev1 != .Ok(.SendReady) {
+            return false
+        }
+
+        // Step 2: Optional RFC 1929 auth
+        if expected_method is .UsernamePassword {
+            let sev2: Result<ServerEvent, Error> = feed_server_chunked(mut server, client.drain_tx().view_of(), step_s)
+            match sev2 {
+                .Ok(.Authenticate(creds)) => {
+                    if !verify_credentials(creds, user, pass) {
+                        return false
+                    }
+                }
+                _ => return false,
+            }
+            if !auth_accept {
+                let r_rej: Result<(), Error> = try { server.reject_auth(0x03u8)?; .Ok(()) } catch { e => .Err(e) }
+                if !(r_rej is .Ok(())) {
+                    return false
+                }
+                let cev2: Result<ClientEvent, Error> = feed_client_chunked(mut client, server.drain_tx().view_of(), step_c)
+                return (cev2 == .Err(.AuthenticationFailed(0x03u8))) && (client.phase() == .Failed) && (server.phase() == .Failed)
+            }
+            let r_acc: Result<(), Error> = try { server.accept_auth()?; .Ok(()) } catch { e => .Err(e) }
+            if !(r_acc is .Ok(())) {
+                return false
+            }
+            let cev2: Result<ClientEvent, Error> = feed_client_chunked(mut client, server.drain_tx().view_of(), step_c)
+            if cev2 != .Ok(.SendReady) {
+                return false
+            }
+        }
+
+        // Step 3: Request (coalesce server_leftover behind client request)
+        let req_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(client.drain_tx())
+        req_buf.push_bytes(server_leftover.view_of())
+        let sev_req: Result<ServerEvent, Error> = try {
+            .Ok(server.feed(req_buf.view_of())?)
+        } catch { e => .Err(e) }
+        if sev_req != .Ok(.RequestReady(Request { command: cmd, target })) {
+            return false
+        }
+        if !req_accept {
+            let r_rej: Result<(), Error> = try { server.reject_request(.NotAllowed)?; .Ok(()) } catch { e => .Err(e) }
+            if !(r_rej is .Ok(())) {
+                return false
+            }
+            let cev_f: Result<ClientEvent, Error> = feed_client_chunked(mut client, server.drain_tx().view_of(), step_c)
+            return (cev_f == .Err(.RequestRejected(.NotAllowed))) && (client.phase() == .Failed) && (server.phase() == .Failed)
+        }
+        let r_acc: Result<(), Error> = try { server.accept_request(bound.clone())?; .Ok(()) } catch { e => .Err(e) }
+        if !(r_acc is .Ok(())) {
+            return false
+        }
+
+        // Step 4: Reply (coalesce client_leftover behind server reply)
+        let rep_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(server.drain_tx())
+        rep_buf.push_bytes(client_leftover.view_of())
+        let cev_done: Result<ClientEvent, Error> = try {
+            .Ok(client.feed(rep_buf.view_of())?)
+        } catch { e => .Err(e) }
+        (cev_done == .Ok(.Established(Reply.succeeded(bound))))
+            && (client.phase() == .Established)
+            && (server.phase() == .Established)
+            && (client.take_leftover() == client_leftover)
+            && (server.take_leftover() == server_leftover)
+    }
+}
+
+priv fn draw_v2_header(mut t: std.Tape) -> socks.proxy_proto.Header {
+    let tlvs: Vec<socks.proxy_proto.Tlv> = []
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(.Alpn(draw_bytes(mut t, 1u64, 8u64)))
+    }
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(.Authority(draw_domain_name(mut t)))
+    }
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(socks.proxy_proto.Tlv.noop(t.uint_span(0u64, 8u64).to_u16()))
+    }
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(.UniqueId(draw_bytes(mut t, 0u64, 32u64)))
+    }
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(.Netns(draw_ascii_word(mut t, 1u64, 16u64, false)))
+    }
+    if t.pick(2u64) == 0u64 {
+        let subs: Vec<socks.proxy_proto.SslSubTlv> = [
+            .Version("TLSv1.3"),
+            .Cn(draw_domain_name(mut t)),
+            .Cipher("TLS_AES_128_GCM_SHA256"),
+        ]
+        tlvs.push(.Ssl(socks.proxy_proto.SslInfo {
+            client: socks.proxy_proto.PP2_CLIENT_SSL,
+            verify: t.draw<u32>(),
+            sub_tlvs: subs,
+        }))
+    }
+    if t.pick(2u64) == 0u64 {
+        tlvs.push(.Custom { kind: 0xE1u8, value: draw_bytes(mut t, 0u64, 12u64) })
+    }
+    let proto: socks.proxy_proto.TransportProtocol = if t.pick(2u64) == 0u64 { .Stream } else { .Dgram }
+    match t.pick(4u64) {
+        0u64 => socks.proxy_proto.Header.v2_local(move tlvs),
+        1u64 => socks.proxy_proto.Header.v2_ipv4(proto, draw_ipv4(mut t), draw_ipv4(mut t), t.draw<u16>(), t.draw<u16>(), move tlvs),
+        2u64 => socks.proxy_proto.Header.v2_ipv6(proto, draw_ipv6(mut t), draw_ipv6(mut t), t.draw<u16>(), t.draw<u16>(), move tlvs),
+        _ => socks.proxy_proto.Header.v2_unix(
+            proto,
+            "/${draw_ascii_word(mut t, 1u64, 24u64, false)}",
+            "/${draw_ascii_word(mut t, 1u64, 24u64, false)}",
+            move tlvs,
+        ),
+    }
+}
+
+test "verify: PROXY Protocol v1 and v2 round-trip with TLVs, CRC32C, and trailing bytes" {
+    verify.property(seed: 303u64, trials: 200u64) { mut t =>
+        let tail: Vec<u8> = draw_bytes(mut t, 0u64, 16u64)
+        let is_v1: bool = t.pick(3u64) == 0u64
+        if is_v1 {
+            let hdr: socks.proxy_proto.Header = match t.pick(3u64) {
+                0u64 => socks.proxy_proto.Header.v1_tcp4(draw_ipv4(mut t), draw_ipv4(mut t), t.draw<u16>(), t.draw<u16>()),
+                1u64 => socks.proxy_proto.Header.v1_tcp6(draw_ipv6(mut t), draw_ipv6(mut t), t.draw<u16>(), t.draw<u16>()),
+                _ => socks.proxy_proto.Header.v1_unknown(),
+            }
+            let v1_res: Result<bool, socks.proxy_proto.Error> = try {
+                let wire: Vec<u8> = socks.proxy_proto.encode(hdr)?
+                let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+                combined.push_bytes(tail.view_of())
+                let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+                let inc_ok: bool = socks.proxy_proto.decode(combined.view_of()[0u64..cut])? is .Incomplete(_)
+                let full_ok: bool = socks.proxy_proto.decode(combined.view_of())? == .Complete(hdr, wire.len())
+                .Ok(inc_ok && full_ok)
+            } catch { e => .Err(e) }
+            v1_res == .Ok(true)
+        } else {
+            let hdr: socks.proxy_proto.Header = draw_v2_header(mut t)
+            let with_crc: bool = t.pick(2u64) == 0u64
+            let v2_res: Result<bool, socks.proxy_proto.Error> = try {
+                let wire: Vec<u8> = if with_crc {
+                    socks.proxy_proto.encode_v2_with_crc32c(hdr)?
+                } else {
+                    socks.proxy_proto.encode_v2(hdr)?
+                }
+                let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+                combined.push_bytes(tail.view_of())
+                let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+                let inc_ok: bool = socks.proxy_proto.decode(combined.view_of()[0u64..cut])? is .Incomplete(_)
+                match socks.proxy_proto.decode(combined.view_of())? {
+                    .Complete(dec, consumed) => {
+                        let base_ok: bool = inc_ok
+                            && consumed == wire.len()
+                            && dec.version == .V2
+                            && dec.command == hdr.command
+                            && dec.family == hdr.family
+                            && dec.protocol == hdr.protocol
+                            && dec.address == hdr.address
+                            && dec.authority() == hdr.authority()
+                            && dec.alpn() == hdr.alpn()
+                            && dec.unique_id() == hdr.unique_id()
+                            && dec.netns() == hdr.netns()
+                            && dec.ssl() == hdr.ssl()
+                        if with_crc {
+                            .Ok(base_ok && (dec.crc32c_value() is .Some(_)))
+                        } else {
+                            .Ok(base_ok && dec == hdr)
+                        }
+                    }
+                    .Incomplete(_) => .Ok(false),
+                }
+            } catch { e => .Err(e) }
+            v2_res == .Ok(true)
+        }
+    }
+}
+
+test "verify: HTTP CONNECT request, response, and BasicAuth round-trip with trailing bytes" {
+    verify.property(seed: 404u64, trials: 200u64) { mut t =>
+        let tail: Vec<u8> = draw_bytes(mut t, 0u64, 16u64)
+        let target: Target = draw_target(mut t)
+        let auth: Option<socks.http_connect.BasicAuth> = if t.pick(2u64) == 0u64 {
+            .Some(socks.http_connect.BasicAuth {
+                username: draw_ascii_word(mut t, 0u64, 20u64, false),
+                password: draw_ascii_word(mut t, 0u64, 20u64, true),
+            })
+        } else {
+            .None
+        }
+        let hcount: u64 = t.uint_span(0u64, 4u64)
+        let headers: Vec<socks.http_connect.Header> = Vec.with_capacity<socks.http_connect.Header>(hcount)
+        for i in 0u64..hcount {
+            headers.push(socks.http_connect.Header {
+                name: "X-Prop-${i}",
+                value: draw_ascii_word(mut t, 1u64, 24u64, true),
+            })
+        }
+        let req: socks.http_connect.ConnectRequest = socks.http_connect.ConnectRequest {
+            target,
+            auth,
+            headers,
+        }
+        let req_res: Result<bool, socks.http_connect.Error> = try {
+            let wire: Vec<u8> = socks.http_connect.encode_request(req)?
+            let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+            combined.push_bytes(tail.view_of())
+            let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+            let inc_ok: bool = socks.http_connect.decode_request(combined.view_of()[0u64..cut])? is .Incomplete(_)
+            let full_ok: bool = socks.http_connect.decode_request(combined.view_of())? == .Complete(req, wire.len())
+            .Ok(inc_ok && full_ok)
+        } catch { e => .Err(e) }
+
+        let minor: u8 = t.pick(2u64).to_u8()
+        let code: u16 = t.uint_span(100u64, 599u64).to_u16()
+        let reason: str = if t.pick(4u64) == 0u64 { "" } else { draw_ascii_word(mut t, 1u64, 16u64, false) }
+        let resp: socks.http_connect.ConnectResponse = socks.http_connect.ConnectResponse {
+            http_minor: minor,
+            status_code: code,
+            reason,
+            headers: [socks.http_connect.Header { name: "X-Edge", value: draw_ascii_word(mut t, 1u64, 16u64, false) }],
+        }
+        let resp_res: Result<bool, socks.http_connect.Error> = try {
+            let wire: Vec<u8> = socks.http_connect.encode_response(resp)?
+            let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+            combined.push_bytes(tail.view_of())
+            let cut: u64 = t.uint_span(0u64, wire.len() - 1u64)
+            let inc_ok: bool = socks.http_connect.decode_response(combined.view_of()[0u64..cut])? is .Incomplete(_)
+            let full_ok: bool = socks.http_connect.decode_response(combined.view_of())? == .Complete(resp, wire.len())
+            .Ok(inc_ok && full_ok)
+        } catch { e => .Err(e) }
+
+        req_res == .Ok(true) && resp_res == .Ok(true)
+    }
+}
+
+test "verify: no panic or trap on arbitrary or prefix-mutated bytes across all decoders" {
+    verify.property(seed: 505u64, trials: 300u64) { mut t =>
+        let raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mode: u64 = t.pick(6u64)
+        if mode == 1u64 {
+            raw_buf.push_byte(0x05u8)
+        } else if mode == 2u64 {
+            raw_buf.push_bytes(socks.proxy_proto.V1_PREFIX)
+        } else if mode == 3u64 {
+            raw_buf.push_bytes(socks.proxy_proto.V2_SIGNATURE)
+        } else if mode == 4u64 {
+            raw_buf.push_str("CONNECT ")
+        } else if mode == 5u64 {
+            raw_buf.push_str("HTTP/1.1 ")
+        }
+        let fuzz: Vec<u8> = draw_bytes(mut t, 0u64, 160u64)
+        raw_buf.push_bytes(fuzz.view_of())
+        let data: [u8] = raw_buf.view_of()
+
+        // Exercise every SOCKS5 decoder
+        let _d1: Result<DecodeStatus<ClientGreeting>, Error> = try { .Ok(decode_client_greeting(data)?) } catch { e => .Err(e) }
+        let _d2: Result<DecodeStatus<ServerSelection>, Error> = try { .Ok(decode_server_selection(data)?) } catch { e => .Err(e) }
+        let _d3: Result<DecodeStatus<UserPassRequest>, Error> = try { .Ok(decode_user_pass_request(data)?) } catch { e => .Err(e) }
+        let _d4: Result<DecodeStatus<UserPassReply>, Error> = try { .Ok(decode_user_pass_reply(data)?) } catch { e => .Err(e) }
+        let _d5: Result<DecodeStatus<Request>, Error> = try { .Ok(decode_request(data)?) } catch { e => .Err(e) }
+        let _d6: Result<DecodeStatus<Reply>, Error> = try { .Ok(decode_reply(data)?) } catch { e => .Err(e) }
+        let _d7: Result<DecodeStatus<UdpHeader>, Error> = try { .Ok(decode_udp_header(data)?) } catch { e => .Err(e) }
+        let _d8: Result<UdpPacket, Error> = try { .Ok(decode_udp_packet(data)?) } catch { e => .Err(e) }
+
+        // Exercise both SOCKS5 state machines
+        let cli_res: Result<ClientEvent, Error> = try {
+            let cli: Socks5ClientHandshake = Socks5ClientHandshake.new(.Connect, Target.unspecified_v4(), .NoAuth)?
+            let _ = cli.drain_tx()
+            .Ok(cli.feed(data)?)
+        } catch { e => .Err(e) }
+        let _ = cli_res
+        let srv: Socks5ServerHandshake = Socks5ServerHandshake.new(.PreferUsernamePassword)
+        let _srv_res: Result<ServerEvent, Error> = try { .Ok(srv.feed(data)?) } catch { e => .Err(e) }
+
+        // Exercise every PROXY Protocol decoder
+        let _p1: Result<DecodeStatus<socks.proxy_proto.Version>, socks.proxy_proto.Error> = try {
+            .Ok(socks.proxy_proto.detect_version(data)?)
+        } catch { e => .Err(e) }
+        let _p2: Result<DecodeStatus<socks.proxy_proto.Header>, socks.proxy_proto.Error> = try {
+            .Ok(socks.proxy_proto.decode(data)?)
+        } catch { e => .Err(e) }
+        let _p3: Result<DecodeStatus<socks.proxy_proto.Header>, socks.proxy_proto.Error> = try {
+            .Ok(socks.proxy_proto.decode_v1(data)?)
+        } catch { e => .Err(e) }
+        let _p4: Result<DecodeStatus<socks.proxy_proto.Header>, socks.proxy_proto.Error> = try {
+            .Ok(socks.proxy_proto.decode_v2(data)?)
+        } catch { e => .Err(e) }
+
+        // Exercise every HTTP CONNECT decoder
+        let _h1: Result<DecodeStatus<socks.http_connect.ConnectRequest>, socks.http_connect.Error> = try {
+            .Ok(socks.http_connect.decode_request(data)?)
+        } catch { e => .Err(e) }
+        let _h2: Result<DecodeStatus<socks.http_connect.ConnectResponse>, socks.http_connect.Error> = try {
+            .Ok(socks.http_connect.decode_response(data)?)
+        } catch { e => .Err(e) }
+        let utf8_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(data)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if utf8_opt is .Some(s) {
+            let _h3: Result<Target, socks.http_connect.Error> = try {
+                .Ok(socks.http_connect.parse_authority(s)?)
+            } catch { e => .Err(e) }
+            let _h4: Result<socks.http_connect.BasicAuth, socks.http_connect.Error> = try {
+                .Ok(socks.http_connect.decode_basic_auth(s)?)
+            } catch { e => .Err(e) }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive State-Space Model Checking (`verify.Model`) for SOCKS5 Handshake
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClientAuthMode {
+    NoAuthOnly,
+    UserPassOnly,
+    UserPassOrNoAuth,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HandshakeStep {
+    Start,
+    Selected,
+    Authed,
+    Established,
+    Failed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct HandshakeModelState {
+    client_mode: ClientAuthMode,
+    server_policy: ServerAuthPolicy,
+    step: HandshakeStep,
+    negotiated_user_pass: bool,
+    auth_verified: bool,
+    downgrade_violated: bool,
+    terminal_consistency_ok: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HandshakeAction {
+    NegotiateMethod,
+    AcceptAuth,
+    RejectAuth,
+    AcceptRequest,
+    RejectRequest,
+    Reset,
+}
+
+@derive(Copy)
+priv struct HandshakeModel {}
+
+priv fn run_concrete_handshake(
+    mode: ClientAuthMode,
+    policy: ServerAuthPolicy,
+    allow_auth: bool,
+    allow_req: bool,
+) -> (ClientPhase, ServerPhase, Option<AuthMethod>, bool) {
+    let target: Target = Target.new(TargetAddr.ipv4(192u8, 0u8, 2u8, 1u8), 443u16)
+    let bound: Target = Target.new(TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 1080u16)
+    let auth: ClientAuth = match mode {
+        .NoAuthOnly => .NoAuth,
+        .UserPassOnly => .UsernamePassword { username: "alice", password: "pw", allow_no_auth: false },
+        .UserPassOrNoAuth => .UsernamePassword { username: "alice", password: "pw", allow_no_auth: true },
+    }
+    let client_res: Result<Socks5ClientHandshake, Error> = try {
+        .Ok(Socks5ClientHandshake.new(.Connect, target, move auth)?)
+    } catch { e => .Err(e) }
+    let client: Socks5ClientHandshake = match move client_res {
+        .Ok(c) => c,
+        .Err(_) => return (.Failed, .Failed, .None, false),
+    }
+    let server: Socks5ServerHandshake = Socks5ServerHandshake.new(policy)
+
+    // 1. Greeting -> Selection
+    let sev1: Result<ServerEvent, Error> = try { .Ok(server.feed(client.drain_tx().view_of())?) } catch { e => .Err(e) }
+    let s2c_1: Vec<u8> = server.drain_tx()
+    let cev1: Result<ClientEvent, Error> = try { .Ok(client.feed(s2c_1.view_of())?) } catch { e => .Err(e) }
+    if (sev1 is .Err(_)) || (cev1 is .Err(_)) {
+        return (client.phase(), server.phase(), server.selected_method(), false)
+    }
+
+    // 2. Optional RFC 1929 Auth
+    let did_auth: bool = false
+    if server.selected_method() == .Some(.UsernamePassword) {
+        let sev2: Result<ServerEvent, Error> = try { .Ok(server.feed(client.drain_tx().view_of())?) } catch { e => .Err(e) }
+        if !(sev2 is .Ok(.Authenticate(_))) {
+            return (client.phase(), server.phase(), server.selected_method(), false)
+        }
+        let auth_res: Result<(), Error> = if allow_auth {
+            did_auth = true
+            try { server.accept_auth()?; .Ok(()) } catch { e => .Err(e) }
+        } else {
+            try { server.reject_auth(1u8)?; .Ok(()) } catch { e => .Err(e) }
+        }
+        if auth_res is .Err(_) {
+            return (client.phase(), server.phase(), server.selected_method(), false)
+        }
+        let cev2: Result<ClientEvent, Error> = try { .Ok(client.feed(server.drain_tx().view_of())?) } catch { e => .Err(e) }
+        if !allow_auth || (cev2 is .Err(_)) {
+            return (client.phase(), server.phase(), server.selected_method(), false)
+        }
+    }
+
+    // 3. Request -> Reply
+    let sev3: Result<ServerEvent, Error> = try { .Ok(server.feed(client.drain_tx().view_of())?) } catch { e => .Err(e) }
+    if !(sev3 is .Ok(.RequestReady(_))) {
+        return (client.phase(), server.phase(), server.selected_method(), did_auth)
+    }
+    let req_res: Result<(), Error> = if allow_req {
+        try { server.accept_request(bound)?; .Ok(()) } catch { e => .Err(e) }
+    } else {
+        try { server.reject_request(.NotAllowed)?; .Ok(()) } catch { e => .Err(e) }
+    }
+    if req_res is .Err(_) {
+        return (client.phase(), server.phase(), server.selected_method(), did_auth)
+    }
+    let _cev3: Result<ClientEvent, Error> = try { .Ok(client.feed(server.drain_tx().view_of())?) } catch { e => .Err(e) }
+    (client.phase(), server.phase(), server.selected_method(), did_auth)
+}
+
+impl verify.Named<HandshakeAction> for HandshakeModel {
+    fn action_name(_m: HandshakeModel, a: HandshakeAction) -> str {
+        match a {
+            .NegotiateMethod => "negotiate_method",
+            .AcceptAuth => "accept_auth",
+            .RejectAuth => "reject_auth",
+            .AcceptRequest => "accept_request",
+            .RejectRequest => "reject_request",
+            .Reset => "reset",
+        }
+    }
+}
+
+impl verify.Model<HandshakeModelState, HandshakeAction> for HandshakeModel {
+    fn init(_m: HandshakeModel, mut out: Vec<HandshakeModelState>) {
+        let modes: Vec<ClientAuthMode> = [.NoAuthOnly, .UserPassOnly, .UserPassOrNoAuth]
+        let policies: Vec<ServerAuthPolicy> = [.NoAuth, .RequireUsernamePassword, .PreferUsernamePassword]
+        for mode in modes {
+            for policy in policies {
+                out.push(HandshakeModelState {
+                    client_mode: mode,
+                    server_policy: policy,
+                    step: .Start,
+                    negotiated_user_pass: false,
+                    auth_verified: false,
+                    downgrade_violated: false,
+                    terminal_consistency_ok: true,
+                })
+            }
+        }
+    }
+
+    fn actions(_m: HandshakeModel, s: HandshakeModelState, mut out: Vec<HandshakeAction>) {
+        match s.step {
+            .Start => out.push(.NegotiateMethod),
+            .Selected => {
+                if s.negotiated_user_pass {
+                    out.push(.AcceptAuth)
+                    out.push(.RejectAuth)
+                } else {
+                    out.push(.AcceptRequest)
+                    out.push(.RejectRequest)
+                }
+            }
+            .Authed => {
+                out.push(.AcceptRequest)
+                out.push(.RejectRequest)
+            }
+            .Established | .Failed => out.push(.Reset),
+        }
+    }
+
+    fn step(_m: HandshakeModel, s: HandshakeModelState, a: HandshakeAction) -> Option<HandshakeModelState> {
+        match a {
+            .NegotiateMethod => {
+                if !(s.step is .Start) {
+                    return .None
+                }
+                let (cp, sp, sel, _did): (ClientPhase, ServerPhase, Option<AuthMethod>, bool) =
+                    run_concrete_handshake(s.client_mode, s.server_policy, true, true)
+                match sel {
+                    .Some(.NoAuth) => {
+                        let downgrade: bool = s.client_mode is .UserPassOnly
+                        .Some(HandshakeModelState {
+                            client_mode: s.client_mode,
+                            server_policy: s.server_policy,
+                            step: .Selected,
+                            negotiated_user_pass: false,
+                            auth_verified: false,
+                            downgrade_violated: downgrade,
+                            terminal_consistency_ok: true,
+                        })
+                    }
+                    .Some(.UsernamePassword) => .Some(HandshakeModelState {
+                        client_mode: s.client_mode,
+                        server_policy: s.server_policy,
+                        step: .Selected,
+                        negotiated_user_pass: true,
+                        auth_verified: false,
+                        downgrade_violated: false,
+                        terminal_consistency_ok: true,
+                    }),
+                    _ => .Some(HandshakeModelState {
+                        client_mode: s.client_mode,
+                        server_policy: s.server_policy,
+                        step: .Failed,
+                        negotiated_user_pass: false,
+                        auth_verified: false,
+                        downgrade_violated: false,
+                        terminal_consistency_ok: (cp is .Failed) && (sp is .Failed),
+                    }),
+                }
+            }
+            .AcceptAuth => {
+                if !(s.step is .Selected) || !s.negotiated_user_pass {
+                    return .None
+                }
+                .Some(HandshakeModelState {
+                    client_mode: s.client_mode,
+                    server_policy: s.server_policy,
+                    step: .Authed,
+                    negotiated_user_pass: true,
+                    auth_verified: true,
+                    downgrade_violated: s.downgrade_violated,
+                    terminal_consistency_ok: true,
+                })
+            }
+            .RejectAuth => {
+                if !(s.step is .Selected) || !s.negotiated_user_pass {
+                    return .None
+                }
+                let (cp, sp, _, did): (ClientPhase, ServerPhase, Option<AuthMethod>, bool) =
+                    run_concrete_handshake(s.client_mode, s.server_policy, false, true)
+                .Some(HandshakeModelState {
+                    client_mode: s.client_mode,
+                    server_policy: s.server_policy,
+                    step: .Failed,
+                    negotiated_user_pass: true,
+                    auth_verified: did,
+                    downgrade_violated: s.downgrade_violated,
+                    terminal_consistency_ok: (cp is .Failed) && (sp is .Failed),
+                })
+            }
+            .AcceptRequest => {
+                let valid_from: bool = (s.step is .Authed) || ((s.step is .Selected) && !s.negotiated_user_pass)
+                if !valid_from {
+                    return .None
+                }
+                let (cp, sp, _, did): (ClientPhase, ServerPhase, Option<AuthMethod>, bool) =
+                    run_concrete_handshake(s.client_mode, s.server_policy, true, true)
+                .Some(HandshakeModelState {
+                    client_mode: s.client_mode,
+                    server_policy: s.server_policy,
+                    step: .Established,
+                    negotiated_user_pass: s.negotiated_user_pass,
+                    auth_verified: did,
+                    downgrade_violated: s.downgrade_violated,
+                    terminal_consistency_ok: (cp is .Established) && (sp is .Established),
+                })
+            }
+            .RejectRequest => {
+                let valid_from: bool = (s.step is .Authed) || ((s.step is .Selected) && !s.negotiated_user_pass)
+                if !valid_from {
+                    return .None
+                }
+                let (cp, sp, _, did): (ClientPhase, ServerPhase, Option<AuthMethod>, bool) =
+                    run_concrete_handshake(s.client_mode, s.server_policy, true, false)
+                .Some(HandshakeModelState {
+                    client_mode: s.client_mode,
+                    server_policy: s.server_policy,
+                    step: .Failed,
+                    negotiated_user_pass: s.negotiated_user_pass,
+                    auth_verified: did,
+                    downgrade_violated: s.downgrade_violated,
+                    terminal_consistency_ok: (cp is .Failed) && (sp is .Failed),
+                })
+            }
+            .Reset => {
+                if !((s.step is .Established) || (s.step is .Failed)) {
+                    return .None
+                }
+                .Some(HandshakeModelState {
+                    client_mode: s.client_mode,
+                    server_policy: s.server_policy,
+                    step: .Start,
+                    negotiated_user_pass: false,
+                    auth_verified: false,
+                    downgrade_violated: false,
+                    terminal_consistency_ok: true,
+                })
+            }
+        }
+    }
+
+    fn check(_m: HandshakeModel, s: HandshakeModelState, mut broken: Vec<verify.FailureId>) {
+        if s.downgrade_violated {
+            broken.push(verify.FailureId.invariant("no_downgrade", .Custom("user_pass_only_downgraded")))
+        }
+        if !s.terminal_consistency_ok {
+            broken.push(verify.FailureId.invariant("terminal_sync", .Custom("client_server_phase_mismatch")))
+        }
+        if (s.step is .Established) && (s.server_policy is .RequireUsernamePassword) && !s.auth_verified {
+            broken.push(verify.FailureId.invariant("require_auth", .Custom("established_without_auth")))
+        }
+        if (s.step is .Established) && (s.client_mode is .UserPassOnly) && !s.auth_verified {
+            broken.push(verify.FailureId.invariant("client_require_auth", .Custom("client_established_without_auth")))
+        }
+    }
+}
+
+test "verify model: exhaustive state-space exploration proves SOCKS5 handshake invariants" {
+    let sp = verify.spec<HandshakeModel, HandshakeModelState, HandshakeAction>(HandshakeModel {})
+    let space = sp.explore(.{ name: "socks5_handshake_protocol", deadlock: true })
+    assert space.states_len() > 0u64
+}

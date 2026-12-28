@@ -1,0 +1,273 @@
+/// Comprehensive unit tests and RFC 9110 §9.3.6 / RFC 7617 test vectors for `socks.http_connect`.
+namespace socks.http_connect
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let limit: u64 = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        if hb[i..(i + nlen)].eq(nb) {
+            return true
+        }
+    }
+    false
+}
+
+test "rfc7617: Basic auth reference vector, colon passwords, verification, and Show redaction" {
+    // RFC 7617 §2 canonical test vector: "Aladdin:open sesame" -> "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    let rfc_auth: BasicAuth = BasicAuth { username: "Aladdin", password: "open sesame" }
+    let encoded: str = encode_basic_auth(rfc_auth)?
+    assert encoded == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    assert decode_basic_auth(encoded)? == rfc_auth
+    assert decode_basic_auth("  basic   QWxhZGRpbjpvcGVuIHNlc2FtZQ==  ")? == rfc_auth
+
+    // Password containing colons and empty password
+    let colon_pw: BasicAuth = BasicAuth { username: "ops", password: "p:a:s:s:w:o:r:d" }
+    assert decode_basic_auth(encode_basic_auth(colon_pw)?)? == colon_pw
+    let empty_pw: BasicAuth = BasicAuth { username: "api-token", password: "" }
+    assert decode_basic_auth(encode_basic_auth(empty_pw)?)? == empty_pw
+
+    // Constant-time verification
+    assert verify_basic_auth(rfc_auth, "Aladdin", "open sesame")
+    assert !verify_basic_auth(rfc_auth, "Aladdin", "wrong")
+    assert !verify_basic_auth(rfc_auth, "other", "open sesame")
+
+    // Show redacts password in BasicAuth and ConnectRequest
+    let shown: str = std.text.show(colon_pw)
+    assert str_contains(shown, "ops")
+    assert str_contains(shown, "<REDACTED>")
+    assert !str_contains(shown, "p:a:s:s:w:o:r:d")
+
+    let req: ConnectRequest = ConnectRequest {
+        target: socks.Target.new(socks.TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 443u16),
+        auth: .Some(colon_pw),
+    }
+    let shown_req: str = std.text.show(req)
+    assert str_contains(shown_req, "<REDACTED>")
+    assert !str_contains(shown_req, "p:a:s:s:w:o:r:d")
+
+    // Rejections
+    let bad_user_colon: Result<str, Error> = try {
+        .Ok(encode_basic_auth(BasicAuth { username: "a:b", password: "c" })?)
+    } catch { e => .Err(e) }
+    assert bad_user_colon is .Err(.InvalidAuth(_))
+
+    let bad_crlf: Result<str, Error> = try {
+        .Ok(encode_basic_auth(BasicAuth { username: "a", password: "b\r\nc" })?)
+    } catch { e => .Err(e) }
+    assert bad_crlf is .Err(.InvalidAuth(_))
+
+    let bad_headers: Vec<str> = [
+        "Bearer xyz",
+        "Basic ",
+        "Basic !!!not-base64!!!",
+        "Basic bm9jb2xvbg==", // "nocolon"
+        "Basic //46YWJj",    // invalid UTF-8 bytes before ':'
+    ]
+    for h in bad_headers {
+        let res: Result<BasicAuth, Error> = try { .Ok(decode_basic_auth(h)?) } catch { e => .Err(e) }
+        assert res is .Err(.InvalidAuth(_))
+    }
+}
+
+test "http_connect: authority parsing for domain, IPv4, bracketed IPv6, and invalid inputs" {
+    let t_dom: socks.Target = parse_authority("server.example.com:443")?
+    assert t_dom == socks.Target.new(socks.TargetAddr.domain("server.example.com")?, 443u16)
+    assert t_dom.authority() == "server.example.com:443"
+
+    let t_v4: socks.Target = parse_authority("192.0.2.10:8080")?
+    assert t_v4 == socks.Target.new(socks.TargetAddr.ipv4(192u8, 0u8, 2u8, 10u8), 8080u16)
+
+    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let t_v6: socks.Target = parse_authority("[2001:db8::1]:443")?
+    assert t_v6 == socks.Target.new(socks.TargetAddr.from_ipv6(v6), 443u16)
+    assert t_v6.authority() == "[2001:db8::1]:443"
+
+    let bad_auths: Vec<str> = [
+        "",
+        "example.com",
+        "example.com:",
+        ":443",
+        "example.com:080",
+        "example.com:65536",
+        "example.com:abc",
+        "2001:db8::1:443",
+        "[::1]443",
+        "[::1]:",
+        "[]:443",
+        "[127.0.0.1]:443",
+        "example.com/path:443",
+        "user@example.com:443",
+    ]
+    for bad in bad_auths {
+        let res: Result<socks.Target, Error> = try { .Ok(parse_authority(bad)?) } catch { e => .Err(e) }
+        assert res is .Err(.InvalidAuthority(_))
+    }
+}
+
+test "rfc9110 §9.3.6: HTTP CONNECT request encode/decode, streaming, headers, and leftover bytes" {
+    let req: ConnectRequest = ConnectRequest {
+        target: socks.Target.new(socks.TargetAddr.domain("server.example.com")?, 443u16),
+        auth: .Some(BasicAuth { username: "Aladdin", password: "open sesame" }),
+        headers: [
+            Header { name: "User-Agent", value: "blood-socks/0.1.0" },
+            Header { name: "Proxy-Connection", value: "keep-alive" },
+        ],
+    }
+    let wire: Vec<u8> = encode_request(req)?
+    let expected: str = "CONNECT server.example.com:443 HTTP/1.1\r\nHost: server.example.com:443\r\nProxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\nUser-Agent: blood-socks/0.1.0\r\nProxy-Connection: keep-alive\r\n\r\n"
+    assert wire.view_of().eq(expected)
+
+    // Incremental byte-by-byte decode with pipelined TLS bytes past \r\n\r\n
+    let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(wire.clone())
+    combined.push_bytes([0x16u8, 0x03u8, 0x01u8, 0x00u8])
+    for i in 0u64..wire.len() {
+        assert decode_request(combined.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    match decode_request(combined.view_of())? {
+        .Complete(dec, consumed) => {
+            assert dec == req
+            assert consumed == wire.len()
+            assert dec.header("user-agent") == .Some("blood-socks/0.1.0")
+            assert dec.header("X-Missing") == .None
+            assert combined.view_of()[consumed..combined.len()].eq([0x16u8, 0x03u8, 0x01u8, 0x00u8])
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // HTTP/1.0 CONNECT with OWS trimming and bracketed IPv6
+    let raw10: [u8] = b"CONNECT [::1]:8443 HTTP/1.0\r\nX-Custom:\t  hello world  \t\r\n\r\n"
+    match decode_request(raw10)? {
+        .Complete(dec, consumed) => {
+            assert consumed == raw10.len()
+            assert dec.target.authority() == "[::1]:8443"
+            assert dec.header("x-custom") == .Some("hello world")
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // Rejections: non-CONNECT fails fast, bad HTTP version, bare LF, duplicate Host/Auth, reserved header on encode
+    let r_get: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(b"GET / HTTP/1.1\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_get is .Err(.InvalidMethod(_))
+
+    let r_h2: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(b"CONNECT a.com:443 HTTP/2.0\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_h2 is .Err(.InvalidVersion(_))
+
+    let r_lf: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(b"CONNECT a.com:443 HTTP/1.1\nHost: a.com:443\n\n")?)
+    } catch { e => .Err(e) }
+    assert r_lf is .Err(.InvalidHeader(_))
+
+    let r_dup_host: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(b"CONNECT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nHost: b.com:443\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_dup_host is .Err(.InvalidHeader(_))
+
+    let r_dup_auth: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(b"CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YTpi\r\nProxy-Authorization: Basic YTpi\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_dup_auth is .Err(.InvalidAuth(_))
+
+    let r_enc_host: Result<Vec<u8>, Error> = try {
+        .Ok(encode_request(ConnectRequest {
+            target: socks.Target.new(socks.TargetAddr.ipv4(127u8, 0u8, 0u8, 1u8), 80u16),
+            headers: [Header { name: "Host", value: "evil.com" }],
+        })?)
+    } catch { e => .Err(e) }
+    assert r_enc_host is .Err(.InvalidHeader(_))
+
+    // Oversized header > MAX_HEADER_BYTES
+    let huge: std.bytes.Bytes = std.bytes.Bytes.new()
+    huge.push_str("CONNECT a.com:443 HTTP/1.1\r\nX-Pad: ")
+    for _ in 0u64..MAX_HEADER_BYTES {
+        huge.push_byte('a')
+    }
+    let r_huge: Result<socks.DecodeStatus<ConnectRequest>, Error> = try {
+        .Ok(decode_request(huge.view_of())?)
+    } catch { e => .Err(e) }
+    assert r_huge is .Err(.HeaderTooLarge(_))
+}
+
+test "rfc9110 §9.3.6: HTTP CONNECT response encode/decode, 200/407/502, streaming, and rejections" {
+    let ok: ConnectResponse = ConnectResponse.ok()
+    assert ok.is_success()
+    assert !ok.is_auth_required()
+    let ok_wire: Vec<u8> = encode_response(ok)?
+    assert ok_wire.view_of().eq(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+    // Streaming + leftover preservation
+    let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(ok_wire.clone())
+    combined.push_str("TUNNELED-PAYLOAD")
+    for i in 0u64..ok_wire.len() {
+        assert decode_response(combined.view_of()[0u64..i])? is .Incomplete(_)
+    }
+    match decode_response(combined.view_of())? {
+        .Complete(dec, consumed) => {
+            assert dec == ok
+            assert consumed == ok_wire.len()
+            assert combined.view_of()[consumed..combined.len()].eq(b"TUNNELED-PAYLOAD")
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // 407 Proxy Authentication Required + quoted realm escaping
+    let auth407: ConnectResponse = ConnectResponse.proxy_auth_required("corp\"proxy\\1")
+    assert auth407.is_auth_required()
+    assert !auth407.is_success()
+    assert auth407.proxy_authenticate() == .Some("Basic realm=\"corp\\\"proxy\\\\1\"")
+    let w407: Vec<u8> = encode_response(auth407)?
+    assert decode_response(w407.view_of())? == .Complete(auth407, w407.len())
+
+    // HTTP/1.0 response & empty reason phrase
+    let raw10: [u8] = b"HTTP/1.0 200\r\nX-Proxy: edge-1\r\n\r\n"
+    match decode_response(raw10)? {
+        .Complete(dec, consumed) => {
+            assert consumed == raw10.len()
+            assert dec.http_minor == 0u8
+            assert dec.status_code == 200u16
+            assert dec.reason == ""
+            assert dec.header("x-proxy") == .Some("edge-1")
+        }
+        .Incomplete(_) => assert false,
+    }
+
+    // 502 error helper
+    let err502: ConnectResponse = ConnectResponse.error(502u16, "Bad Gateway")
+    assert !err502.is_success()
+    assert !err502.is_auth_required()
+    let w502: Vec<u8> = encode_response(err502)?
+    assert decode_response(w502.view_of())? == .Complete(err502, w502.len())
+
+    // Rejections
+    let r_bad_ver: Result<socks.DecodeStatus<ConnectResponse>, Error> = try {
+        .Ok(decode_response(b"SSH-2.0-OpenSSH\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_bad_ver is .Err(.InvalidVersion(_))
+
+    let r_bad_code: Result<socks.DecodeStatus<ConnectResponse>, Error> = try {
+        .Ok(decode_response(b"HTTP/1.1 099 Bad\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_bad_code is .Err(.InvalidStatusLine(_))
+
+    let r_bad_enc: Result<Vec<u8>, Error> = try {
+        .Ok(encode_response(ConnectResponse { http_minor: 2u8, status_code: 200u16, reason: "OK" })?)
+    } catch { e => .Err(e) }
+    assert r_bad_enc is .Err(.InvalidVersion(_))
+
+    let r_bad_hdr: Result<socks.DecodeStatus<ConnectResponse>, Error> = try {
+        .Ok(decode_response(b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n")?)
+    } catch { e => .Err(e) }
+    assert r_bad_hdr is .Err(.InvalidHeader(_))
+}

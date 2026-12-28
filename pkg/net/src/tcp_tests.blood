@@ -1,0 +1,506 @@
+/// Loopback TCP and UDP integration tests for `socks.net`.
+namespace socks.net
+
+test "socks.net: SOCKS5 NoAuth loopback connect, Tunnel buffering, and bidirectional echo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        let target: socks.Target = socks.Target.new(socks.TargetAddr.domain("echo.internal")?, 7000u16)
+
+        scope {
+            let srv = fork {
+                let fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let accepted: AcceptedSocks5 = try {
+                    accept_socks5_handshake(
+                        fd,
+                        .NoAuth,
+                        { _c => false },
+                        { _req => .Ok(socks.Target.from_socket_addr(proxy_addr)) },
+                        3000u64,
+                    )?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                }
+                let tunnel: Tunnel = Tunnel.new(move fd, move accepted.leftover)
+                defer tunnel.close()
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let n: u64 = tunnel.recv(mut rx, 64u64)?
+                assert n == 11u64
+                tunnel.send(rx.view_of())?
+                tunnel.shutdown_write()?
+                accepted.request
+            }
+
+            let cli_res: Result<str, Error> = try {
+                let conn: Socks5Connection = connect_via_socks5(proxy_addr, .Connect, target.clone(), .NoAuth, 3000u64)?
+                assert conn.reply().code == .Succeeded
+                let tunnel: Tunnel = conn.into_tunnel()
+                defer tunnel.close()
+                assert tunnel.buffered_len() == 0u64
+                tunnel.send(b"hello-world")?
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let got: u64 = tunnel.recv(mut out, 64u64)?
+                assert got == 11u64
+                // Server called shutdown_write -> next recv returns 0 (EOF)
+                let eof_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+                assert tunnel.recv(mut eof_buf, 16u64)? == 0u64
+                .Ok(out.to_str() ?? "")
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<socks.Request, Error> = srv.join()
+            let echoed: str = match cli_res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+            let srv_req: socks.Request = match srv_res {
+                .Ok(r) => r,
+                .Err(e) => fail e,
+            }
+            assert echoed == "hello-world"
+            assert srv_req == socks.Request { command: .Connect, target }
+        }
+    }
+}
+
+test "socks.net: SOCKS5 RFC 1929 auth failure and request rejection propagate exact errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        let target: socks.Target = socks.Target.new(socks.TargetAddr.ipv4(192u8, 0u8, 2u8, 1u8), 443u16)
+
+        scope {
+            let srv = fork {
+                // Connection 1: bad password
+                let fd1: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let r1: Result<AcceptedSocks5, Error> = try {
+                    .Ok(accept_socks5_handshake(
+                        fd1,
+                        .RequireUsernamePassword,
+                        { c => socks.verify_credentials(c, "alice", "good") },
+                        { _req => .Ok(socks.Target.from_socket_addr(proxy_addr)) },
+                        3000u64,
+                    )?)
+                } catch { e => .Err(e) }
+                std.sys.Net.close_quiet(move fd1)
+
+                // Connection 2: valid auth, request denied with NotAllowed
+                let fd2: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let r2: Result<AcceptedSocks5, Error> = try {
+                    .Ok(accept_socks5_handshake(
+                        fd2,
+                        .RequireUsernamePassword,
+                        { c => socks.verify_credentials(c, "alice", "good") },
+                        { _req => .Err(.NotAllowed) },
+                        3000u64,
+                    )?)
+                } catch { e => .Err(e) }
+                std.sys.Net.close_quiet(move fd2)
+                (r1 is .Err(.Socks(.AuthenticationFailed(_)))) && (r2 is .Err(.Socks(.RequestRejected(.NotAllowed))))
+            }
+
+            let bad_auth: Result<(), Error> = try {
+                let c: Socks5Connection = connect_via_socks5(
+                    proxy_addr,
+                    .Connect,
+                    target.clone(),
+                    .UsernamePassword { username: "alice", password: "wrong" },
+                    3000u64,
+                )?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let denied_req: Result<(), Error> = try {
+                let c: Socks5Connection = connect_via_socks5(
+                    proxy_addr,
+                    .Connect,
+                    move target,
+                    .UsernamePassword { username: "alice", password: "good" },
+                    3000u64,
+                )?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<bool, Error> = srv.join()
+            assert bad_auth is .Err(.Socks(.AuthenticationFailed(_)))
+            assert denied_req is .Err(.Socks(.RequestRejected(.NotAllowed)))
+            let srv_ok: bool = match srv_res {
+                .Ok(b) => b,
+                .Err(e) => fail e,
+            }
+            assert srv_ok
+        }
+    }
+}
+
+test "socks.net: SOCKS5 BIND two-reply flow preserves coalesced payload via Tunnel.recv_socks5_reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        let first_bound: socks.Target = socks.Target.new(socks.TargetAddr.ipv4(198u8, 51u8, 100u8, 1u8), 40001u16)
+        let peer_bound: socks.Target = socks.Target.new(socks.TargetAddr.ipv4(203u8, 0u8, 113u8, 9u8), 55123u16)
+
+        scope {
+            let srv = fork {
+                let fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let accepted: AcceptedSocks5 = try {
+                    accept_socks5_handshake(
+                        fd,
+                        .NoAuth,
+                        { _c => false },
+                        { _req => .Ok(first_bound.clone()) },
+                        3000u64,
+                    )?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                }
+                let tunnel: Tunnel = Tunnel.new(move fd, move accepted.leftover)
+                defer tunnel.close()
+                let rep2_wire: Vec<u8> = try {
+                    socks.encode_reply(socks.Reply.succeeded(peer_bound.clone()))?
+                } catch { e => fail Error.Socks(e) }
+                let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(move rep2_wire)
+                combined.push_str("INBOUND-FTP-BANNER")
+                tunnel.send_timeout(combined.view_of(), 3000u64)?
+                true
+            }
+
+            let cli_res: Result<(socks.Reply, socks.Reply, str), Error> = try {
+                let conn: Socks5Connection = connect_via_socks5(
+                    proxy_addr,
+                    .Bind,
+                    socks.Target.new(socks.TargetAddr.ipv4(203u8, 0u8, 113u8, 9u8), 21u16),
+                    .NoAuth,
+                    3000u64,
+                )?
+                let (tunnel, rep1): (Tunnel, socks.Reply) = conn.into_parts()
+                defer tunnel.close()
+                let rep2: socks.Reply = tunnel.recv_socks5_reply(3000u64)?
+                let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let _ = tunnel.recv_timeout(mut data, 64u64, 3000u64)?
+                .Ok((rep1, rep2, data.to_str() ?? ""))
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<bool, Error> = srv.join()
+            let (rep1, rep2, banner): (socks.Reply, socks.Reply, str) = match cli_res {
+                .Ok(t) => t,
+                .Err(e) => fail e,
+            }
+            let srv_ok: bool = match srv_res {
+                .Ok(b) => b,
+                .Err(e) => fail e,
+            }
+            assert srv_ok
+            assert rep1 == socks.Reply.succeeded(first_bound)
+            assert rep2 == socks.Reply.succeeded(peer_bound)
+            assert banner == "INBOUND-FTP-BANNER"
+        }
+    }
+}
+
+test "socks.net: PROXY Protocol v1 and v2 send/read over TCP preserve pipelined leftover bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let h1: socks.proxy_proto.Header = socks.proxy_proto.Header.v1_tcp4(
+            std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 5u8]),
+            std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 6u8]),
+            12345u16,
+            80u16,
+        )
+        let h2: socks.proxy_proto.Header = socks.proxy_proto.Header.v2_ipv6(
+            .Stream,
+            std.sys.Ipv6Addr.parse("2001:db8::1")?,
+            std.sys.Ipv6Addr.parse("2001:db8::2")?,
+            54321u16,
+            443u16,
+            [.Authority("edge.example"), .Crc32c(0u32)],
+        )
+
+        scope {
+            let srv = fork {
+                let fd1: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let r1: ProxyHeaderRead = try {
+                    read_proxy_header(fd1, 3000u64)?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd1)
+                        fail e
+                    }
+                }
+                std.sys.Net.close_quiet(move fd1)
+
+                let fd2: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let r2: ProxyHeaderRead = try {
+                    read_proxy_header(fd2, 3000u64)?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd2)
+                        fail e
+                    }
+                }
+                std.sys.Net.close_quiet(move fd2)
+                (r1, r2)
+            }
+
+            let cli_res: Result<(), Error> = try {
+                let c1: std.os.Fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail Error.Io(e) }
+                defer std.sys.Net.close_quiet(move c1)
+                let w1: Vec<u8> = try { socks.proxy_proto.encode(h1)? } catch { e => fail Error.ProxyProto(e) }
+                let combined1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move w1)
+                combined1.push_str("HTTP-V1-TAIL")
+                try { std.sys.Net.send(c1, combined1.view_of())? } catch { e => fail Error.Io(e) }
+
+                let c2: std.os.Fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail Error.Io(e) }
+                defer std.sys.Net.close_quiet(move c2)
+                send_proxy_header(c2, h2, 3000u64)?
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<(ProxyHeaderRead, ProxyHeaderRead), Error> = srv.join()
+            if cli_res is .Err(e) {
+                fail e
+            }
+            let (r1, r2): (ProxyHeaderRead, ProxyHeaderRead) = match srv_res {
+                .Ok(pair) => pair,
+                .Err(e) => fail e,
+            }
+            assert r1.header == h1
+            assert r1.leftover.view_of().eq(b"HTTP-V1-TAIL")
+            assert r2.header.version == .V2
+            assert r2.header.authority() == .Some("edge.example")
+            assert r2.header.crc32c_value() is .Some(_)
+        }
+    }
+}
+
+test "socks.net: HTTP CONNECT 403 rejection, 407 challenge, and 200 tunnel over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        let target: socks.Target = socks.Target.new(socks.TargetAddr.domain("db.example")?, 5432u16)
+
+        scope {
+            let srv = fork {
+                // Connection 1: 403 Forbidden
+                let fd1: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let _ = try {
+                    accept_http_connect(fd1, { _req => socks.http_connect.ConnectResponse.error(403u16, "Forbidden") }, 3000u64)?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd1)
+                        fail e
+                    }
+                }
+                std.sys.Net.close_quiet(move fd1)
+
+                // Connection 2: 200 OK + echo
+                let fd2: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let acc: AcceptedHttpConnect = try {
+                    accept_http_connect(
+                        fd2,
+                        { req =>
+                            match req.auth {
+                                .Some(a) if socks.http_connect.verify_basic_auth(a, "u", "p:w") => socks.http_connect.ConnectResponse.ok(),
+                                _ => socks.http_connect.ConnectResponse.proxy_auth_required("r"),
+                            }
+                        },
+                        3000u64,
+                    )?
+                } catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd2)
+                        fail e
+                    }
+                }
+                let tunnel: Tunnel = Tunnel.new(move fd2, move acc.leftover)
+                defer tunnel.close()
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let _ = tunnel.recv_timeout(mut rx, 64u64, 3000u64)?
+                tunnel.send_timeout(rx.view_of(), 3000u64)?
+                acc.request.target
+            }
+
+            let rej: Result<(), Error> = try {
+                let c: HttpConnectConnection = connect_via_http_proxy(
+                    proxy_addr,
+                    socks.http_connect.ConnectRequest { target: target.clone() },
+                    3000u64,
+                )?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let cli_res: Result<str, Error> = try {
+                let conn: HttpConnectConnection = connect_via_http_proxy(
+                    proxy_addr,
+                    socks.http_connect.ConnectRequest {
+                        target: target.clone(),
+                        auth: .Some(socks.http_connect.BasicAuth { username: "u", password: "p:w" }),
+                    },
+                    3000u64,
+                )?
+                assert conn.response().status_code == 200u16
+                let tunnel: Tunnel = conn.into_tunnel()
+                defer tunnel.close()
+                tunnel.send_timeout(b"tunnel-bytes", 3000u64)?
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                let _ = tunnel.recv_timeout(mut out, 64u64, 3000u64)?
+                .Ok(out.to_str() ?? "")
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<socks.Target, Error> = srv.join()
+            match rej {
+                .Err(.HttpProxyRejected { response }) => assert response.status_code == 403u16,
+                _ => assert false,
+            }
+            let echoed: str = match cli_res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+            let srv_target: socks.Target = match srv_res {
+                .Ok(t) => t,
+                .Err(e) => fail e,
+            }
+            assert echoed == "tunnel-bytes"
+            assert srv_target == target
+        }
+    }
+}
+
+test "socks.net: SOCKS5 UDP relay send_socks5_udp and recv_socks5_udp over loopback" {
+    provide { std.sys.Host } {
+        let srv_fd: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.bind(srv_fd, std.sys.SocketAddr.localhost(0u16))?
+        let srv_port: u16 = std.sys.Net.local_port(srv_fd)?
+        let relay_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv_port)
+
+        let cli_fd: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        std.sys.Net.bind(cli_fd, std.sys.SocketAddr.localhost(0u16))?
+
+        let payload: Vec<u8> = b"udp-datagram-payload"
+        let pkt: socks.UdpPacket = socks.UdpPacket {
+            frag: 0x00u8,
+            target: socks.Target.new(socks.TargetAddr.domain("dns.example")?, 53u16),
+            payload,
+        }
+        let sent: u64 = send_socks5_udp(cli_fd, relay_addr, pkt)?
+        assert sent > 20u64
+
+        let (_peer, got): (std.sys.SocketAddr, socks.UdpPacket) = recv_socks5_udp(srv_fd, 512u64)?
+        assert got == pkt
+    }
+}
+
+test "socks.net: timeout and unexpected EOF handling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        scope {
+            let srv = fork {
+                // Connection 1: immediately closes -> UnexpectedEof
+                let fd1: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                std.sys.Net.close_quiet(move fd1)
+
+                // Connection 2: holds socket open silently until client times out and closes -> Timeout
+                let fd2: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail Error.Io(e) }
+                let drain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                loop {
+                    drain.clear()
+                    let step: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.recv_upto(fd2, mut drain, 64u64)?)
+                    } catch { e => .Err(e) }
+                    match step {
+                        .Ok(n) if n > 0u64 => continue,
+                        _ => break,
+                    }
+                }
+                std.sys.Net.close_quiet(move fd2)
+                true
+            }
+
+            let eof_res: Result<(), Error> = try {
+                let c: Socks5Connection = connect_via_socks5(
+                    addr,
+                    .Connect,
+                    socks.Target.unspecified_v4(),
+                    .NoAuth,
+                    1000u64,
+                )?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let timeout_res: Result<(), Error> = try {
+                let c: Socks5Connection = connect_via_socks5(
+                    addr,
+                    .Connect,
+                    socks.Target.unspecified_v4(),
+                    .NoAuth,
+                    30u64,
+                )?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+
+            let srv_res: Result<bool, Error> = srv.join()
+            assert eof_res is .Err(.UnexpectedEof(_))
+            assert timeout_res is .Err(.Timeout(_))
+            let srv_ok: bool = match srv_res {
+                .Ok(b) => b,
+                .Err(e) => fail e,
+            }
+            assert srv_ok
+        }
+    }
+}
+
+test "socks.net: Tunnel buffered accessors drain pre-buffered bytes before socket I/O" {
+    provide { std.sys.Host } {
+        let sock: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        let initial: Vec<u8> = b"prebuffered-data"
+        let tunnel: Tunnel = Tunnel.new(move sock, move initial)
+        assert tunnel.buffered_len() == 16u64
+        assert tunnel.buffered().eq(b"prebuffered-data")
+
+        let first: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let n_res: Result<u64, Error> = try {
+            .Ok(tunnel.recv(mut first, 4u64)?)
+        } catch { e => .Err(e) }
+        let len_after: u64 = tunnel.buffered_len()
+        let rest: Vec<u8> = tunnel.take_buffered()
+        let len_empty: u64 = tunnel.buffered_len()
+        let (fd, rem): (std.os.Fd, Vec<u8>) = tunnel.into_parts()
+        std.sys.Net.close_quiet(move fd)
+
+        assert n_res == .Ok(4u64)
+        assert first.view_of().eq(b"preb")
+        assert len_after == 12u64
+        assert rest.view_of().eq(b"uffered-data")
+        assert len_empty == 0u64
+        assert rem.len() == 0u64
+    }
+}

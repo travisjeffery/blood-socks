@@ -1,0 +1,13 @@
+/// `socks_examples`: runnable loopback demonstration of SOCKS5 (RFC 1929 auth), HAProxy PROXY
+/// Protocol v2 (Authority + ALPN + CRC32C TLVs), and HTTP CONNECT handshakes.
+Package {
+    name: "socks_examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "socks_examples.main"
+    caps: [.Clock, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "socks", caps: [] }
+        Dep { name: "socks.net", caps: [.Clock, .Net] }
+    ]
+}

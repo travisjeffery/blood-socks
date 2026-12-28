@@ -1,0 +1,691 @@
+/// Pure Sans-I/O HTTP `CONNECT` tunnel request and response wire codec (RFC 9110 §9.3.6 &
+/// RFC 7617 Basic authentication, `caps: []`), with incremental `\r\n\r\n` streaming framing and
+/// constant-time credential verification.
+namespace socks.http_connect
+
+/// Maximum accepted byte length of an HTTP CONNECT request or response header block (16 KiB).
+pub const MAX_HEADER_BYTES: u64 = 16_384u64
+
+/// An HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct Header {
+    /// Header field name (ASCII token bytes).
+    pub name: str,
+    /// Header field value (no CR/LF bytes).
+    pub value: str,
+}
+
+/// HTTP `Proxy-Authorization: Basic ...` credentials (RFC 7617).
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+@derive(Eq)
+pub struct BasicAuth {
+    /// Username (must not contain `:` or CR/LF).
+    pub username: str,
+    /// Password (may contain `:`, must not contain CR/LF).
+    pub password: str,
+}
+
+impl std.Show for BasicAuth {
+    fn show(x: Self, mut s: str) {
+        s.push("BasicAuth { username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\" }")
+    }
+}
+
+/// An HTTP `CONNECT host:port HTTP/1.1` tunnel request.
+@derive(Eq, Show)
+pub struct ConnectRequest {
+    /// Target host and port (`authority-form`).
+    pub target: socks.Target,
+    /// Optional Basic `Proxy-Authorization` credentials.
+    pub auth: Option<BasicAuth> = .None,
+    /// Additional custom request headers (`Host` and `Proxy-Authorization` are managed via fields).
+    pub headers: Vec<Header> = [],
+}
+
+/// An HTTP `CONNECT` tunnel response (`HTTP/1.x STATUS REASON` + headers).
+@derive(Eq, Show)
+pub struct ConnectResponse {
+    /// HTTP minor version (`0` for `HTTP/1.0`, `1` for `HTTP/1.1`).
+    pub http_minor: u8 = 1u8,
+    /// Three-digit HTTP status code (e.g., `200`, `407`, `403`, `502`).
+    pub status_code: u16,
+    /// Optional reason phrase (e.g., `"Connection Established"`).
+    pub reason: str,
+    /// Response headers.
+    pub headers: Vec<Header> = [],
+}
+
+/// Recoverable HTTP CONNECT wire encoding and decoding errors.
+@derive(Eq, Show)
+pub enum Error {
+    /// Header block exceeded [[MAX_HEADER_BYTES]] before terminating with `\r\n\r\n`.
+    HeaderTooLarge(u64),
+    /// Request method was not `CONNECT`.
+    InvalidMethod(str),
+    /// Request target authority (`host:port`) was malformed or missing a valid port.
+    InvalidAuthority(str),
+    /// HTTP version string was not `HTTP/1.0` or `HTTP/1.1`.
+    InvalidVersion(str),
+    /// Response status line or three-digit status code was malformed.
+    InvalidStatusLine(str),
+    /// A header name or value was empty, contained CR/LF/control bytes, or lacked `:`.
+    InvalidHeader(str),
+    /// `Proxy-Authorization` credentials violated RFC 7617 syntax or Base64/UTF-8 decoding.
+    InvalidAuth(str),
+}
+
+// ---------------------------------------------------------------------------
+// ASCII helpers & Basic Auth (RFC 7617)
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn validate_header_name(name: str) fails { Error } {
+    if name.len() == 0u64 {
+        fail Error.InvalidHeader("header name must not be empty")
+    }
+    for i in 0u64..name.len() {
+        if !is_tchar(name.byte(i)) {
+            fail Error.InvalidHeader("header name contains invalid token character")
+        }
+    }
+}
+
+priv fn validate_header_value(val: str) fails { Error } {
+    for i in 0u64..val.len() {
+        let b: u8 = val.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 || (b < 0x20u8 && b != '\t') || b == 0x7Fu8 {
+            fail Error.InvalidHeader("header value contains forbidden control character")
+        }
+    }
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes `auth` as an RFC 7617 `Basic <base64(username:password)>` header value.
+pub fn encode_basic_auth(auth: BasicAuth) -> str fails { Error } {
+    if has_crlf_or_nul(auth.username) || has_crlf_or_nul(auth.password) {
+        fail Error.InvalidAuth("credentials must not contain CR, LF, or NUL")
+    }
+    for i in 0u64..auth.username.len() {
+        if auth.username.byte(i) == ':' {
+            fail Error.InvalidAuth("Basic auth username must not contain ':'")
+        }
+    }
+    let raw: str = "${auth.username}:${auth.password}"
+    let b64: str = std.enc.base64_str(raw, .Standard)
+    "Basic ${b64}"
+}
+
+/// Decodes an RFC 7617 `Basic <base64>` header value into [[BasicAuth]].
+pub fn decode_basic_auth(header_value: str) -> BasicAuth fails { Error } {
+    let trimmed: str = header_value.trim()
+    let n: u64 = trimmed.len()
+    if n < 6u64 {
+        fail Error.InvalidAuth("expected 'Basic <token>' header value")
+    }
+    let prefix: view str = trimmed[0u64..6u64]
+    if !ascii_eq_ignore_case(prefix, b"Basic ") {
+        fail Error.InvalidAuth("unsupported Proxy-Authorization scheme (expected Basic)")
+    }
+    let token_start: u64 = 6u64
+    while token_start < n && trimmed.byte(token_start) == ' ' {
+        token_start += 1u64
+    }
+    let token: view str = trimmed[token_start..n]
+    let decoded_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(token, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidAuth("invalid Base64 in Basic credentials"),
+    }
+    let decoded: str = try {
+        std.text.from_utf8_slice(decoded_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidAuth("Basic credentials are not valid UTF-8"),
+    }
+    let colon: u64 = std.bytes.find_byte(decoded, 0u64, decoded.len(), ':')
+    if colon >= decoded.len() {
+        fail Error.InvalidAuth("decoded Basic credentials missing ':' separator")
+    }
+    let user_view: view str = decoded[0u64..colon]
+    let pass_view: view str = decoded[(colon + 1u64)..decoded.len()]
+    let username: str = user_view.to_owned()
+    let password: str = pass_view.to_owned()
+    if has_crlf_or_nul(username) || has_crlf_or_nul(password) {
+        fail Error.InvalidAuth("decoded Basic credentials contain CR, LF, or NUL")
+    }
+    BasicAuth { username, password }
+}
+
+/// Verifies submitted [[BasicAuth]] credentials against `expected_username` and
+/// `expected_password` using constant-time byte comparisons without short-circuiting.
+pub fn verify_basic_auth(
+    submitted: BasicAuth,
+    expected_username: str,
+    expected_password: str,
+) -> bool {
+    let user_ok: bool = socks.constant_time_eq(submitted.username, expected_username)
+    let pass_ok: bool = socks.constant_time_eq(submitted.password, expected_password)
+    user_ok && pass_ok
+}
+
+// ---------------------------------------------------------------------------
+// Response convenience constructors & header lookup
+// ---------------------------------------------------------------------------
+
+/// Constructs a standard `HTTP/1.1 200 Connection Established` response.
+pub fn ConnectResponse.ok() -> ConnectResponse {
+    ConnectResponse {
+        http_minor: 1u8,
+        status_code: 200u16,
+        reason: "Connection Established",
+        headers: [],
+    }
+}
+
+priv fn escape_quoted_string(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Constructs an `HTTP/1.1 407 Proxy Authentication Required` response advertising Basic auth
+/// for `realm`.
+pub fn ConnectResponse.proxy_auth_required(realm: str) -> ConnectResponse {
+    let escaped: str = escape_quoted_string(realm)
+    ConnectResponse {
+        http_minor: 1u8,
+        status_code: 407u16,
+        reason: "Proxy Authentication Required",
+        headers: [Header { name: "Proxy-Authenticate", value: "Basic realm=\"${escaped}\"" }],
+    }
+}
+
+/// Constructs an error [[ConnectResponse]] with `status_code` and `reason`.
+pub fn ConnectResponse.error(status_code: u16, reason: str) -> ConnectResponse {
+    ConnectResponse {
+        http_minor: 1u8,
+        status_code,
+        reason: reason.clone(),
+        headers: [],
+    }
+}
+
+/// Returns `true` when `resp.status_code` is a `2xx` tunnel-established status.
+pub fn ConnectResponse.is_success(resp: ConnectResponse) -> bool {
+    resp.status_code >= 200u16 && resp.status_code < 300u16
+}
+
+/// Returns `true` when `resp.status_code == 407` (Proxy Authentication Required).
+pub fn ConnectResponse.is_auth_required(resp: ConnectResponse) -> bool {
+    resp.status_code == 407u16
+}
+
+/// Performs an ASCII case-insensitive lookup for the first header named `name` on `resp`.
+pub fn ConnectResponse.header(resp: ConnectResponse, name: str) -> Option<str> {
+    for h in resp.headers {
+        if ascii_eq_ignore_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the `Proxy-Authenticate` header value on `resp`, if present.
+pub fn ConnectResponse.proxy_authenticate(resp: ConnectResponse) -> Option<str> {
+    resp.header("Proxy-Authenticate")
+}
+
+/// Performs an ASCII case-insensitive lookup for the first custom header named `name` on `req`.
+pub fn ConnectRequest.header(req: ConnectRequest, name: str) -> Option<str> {
+    for h in req.headers {
+        if ascii_eq_ignore_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Authority parsing & incremental `\r\n\r\n` framing helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_port_bytes(bs: [u8]) -> u16 fails { Error } {
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 5u64 {
+        fail Error.InvalidAuthority("invalid port")
+    }
+    let b0: u8 = bs[0]
+    if b0 < '0' || b0 > '9' {
+        fail Error.InvalidAuthority("port must be decimal digits")
+    }
+    if b0 == '0' && n > 1u64 {
+        fail Error.InvalidAuthority("port must not contain leading zeroes")
+    }
+    let acc: u64 = (b0 - '0').to_u64()
+    for i in 1u64..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' {
+            fail Error.InvalidAuthority("port must be decimal digits")
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 {
+            fail Error.InvalidAuthority("port exceeds 65535")
+        }
+    }
+    acc.to_u16()
+}
+
+/// Parses an HTTP `CONNECT` authority target (`host:port`, `[ipv6]:port`, or `ipv4:port`) into a
+/// [[socks.Target]].
+pub fn parse_authority(authority: str) -> socks.Target fails { Error } {
+    let n: u64 = authority.len()
+    if n < 3u64 {
+        fail Error.InvalidAuthority("authority must be host:port")
+    }
+    if authority.byte(0) == '[' {
+        let close: u64 = std.bytes.find_byte(authority, 1u64, n, ']')
+        if close >= n || close + 2u64 > n || authority.byte(close + 1u64) != ':' {
+            fail Error.InvalidAuthority("malformed bracketed IPv6 authority")
+        }
+        let ip_view: view str = authority[1u64..close]
+        let ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse_bytes(ip_view)?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidAuthority("invalid IPv6 literal in authority"),
+        }
+        let port_view: view str = authority[(close + 2u64)..n]
+        let port: u16 = parse_port_bytes(port_view)?
+        return socks.Target.new(socks.TargetAddr.from_ipv6(ip), port)
+    }
+    let colon: u64 = std.bytes.find_byte(authority, 0u64, n, ':')
+    if colon == 0u64 || colon + 1u64 >= n {
+        fail Error.InvalidAuthority("authority missing host or :port")
+    }
+    // Reject extra colons in unbracketed hosts (unbracketed IPv6 is invalid in authority-form).
+    if std.bytes.find_byte(authority, colon + 1u64, n, ':') < n {
+        fail Error.InvalidAuthority("IPv6 authority must be enclosed in brackets")
+    }
+    let host_view: view str = authority[0u64..colon]
+    let port_view: view str = authority[(colon + 1u64)..n]
+    let port: u16 = parse_port_bytes(port_view)?
+    let ipv4_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse_bytes(host_view)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match ipv4_opt {
+        .Some(ip) => socks.Target.new(socks.TargetAddr.from_ipv4(ip), port),
+        .None => {
+            let host: str = host_view.to_owned()
+            let addr: socks.TargetAddr = try {
+                socks.TargetAddr.domain(host)?
+            } catch {
+                _ => fail Error.InvalidAuthority("invalid domain name in authority"),
+            }
+            socks.Target.new(move addr, port)
+        }
+    }
+}
+
+/// Scans `data` for the `\r\n\r\n` header terminator up to `MAX_HEADER_BYTES`, validating strict
+/// CRLF line endings along the way. Returns `.Complete(header_end_exclusive, total_consumed)` or
+/// `.Incomplete(min_needed)`.
+priv fn find_header_end(data: [u8]) -> socks.DecodeStatus<u64> fails { Error } {
+    let n: u64 = data.len()
+    let scan_limit: u64 = std.num.min<u64>(n, MAX_HEADER_BYTES)
+    let i: u64 = 0u64
+    while i < scan_limit {
+        let b: u8 = data[i]
+        if b == '\n' {
+            fail Error.InvalidHeader("bare LF without preceding CR")
+        }
+        if b == '\r' {
+            if i + 1u64 >= scan_limit {
+                if n >= MAX_HEADER_BYTES {
+                    fail Error.HeaderTooLarge(n)
+                }
+                return .Incomplete(3u64)
+            }
+            if data[i + 1u64] != '\n' {
+                fail Error.InvalidHeader("CR not immediately followed by LF")
+            }
+            if i + 2u64 < scan_limit {
+                if data[i + 2u64] == '\r' {
+                    if i + 3u64 >= scan_limit {
+                        if n >= MAX_HEADER_BYTES {
+                            fail Error.HeaderTooLarge(n)
+                        }
+                        return .Incomplete(1u64)
+                    }
+                    if data[i + 3u64] != '\n' {
+                        fail Error.InvalidHeader("CR not immediately followed by LF")
+                    }
+                    return .Complete(i, i + 4u64)
+                }
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    if n >= MAX_HEADER_BYTES {
+        fail Error.HeaderTooLarge(n)
+    }
+    let need: u64 = if n >= 2u64 && data[n - 2u64] == '\r' && data[n - 1u64] == '\n' {
+        2u64
+    } else if n >= 1u64 && data[n - 1u64] == '\r' {
+        3u64
+    } else {
+        4u64
+    }
+    .Incomplete(need)
+}
+
+priv fn trim_ows(bs: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bs.len()
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t') {
+        end -= 1u64
+    }
+    bs[start..end]
+}
+
+priv fn parse_header_line(line: [u8]) -> Header fails { Error } {
+    let colon: u64 = std.bytes.find_byte(line, 0u64, line.len(), ':')
+    if colon == 0u64 || colon >= line.len() {
+        fail Error.InvalidHeader("header line missing ':' separator")
+    }
+    let name: str = try {
+        std.text.from_utf8_slice(line[0u64..colon])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidHeader("header name is not valid UTF-8"),
+    }
+    validate_header_name(name)?
+    let val_slice: [u8] = trim_ows(line[(colon + 1u64)..line.len()])
+    let value: str = try {
+        std.text.from_utf8_slice(val_slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidHeader("header value is not valid UTF-8"),
+    }
+    validate_header_value(value)?
+    Header { name, value }
+}
+
+priv fn parse_http_version(bs: [u8]) -> u8 fails { Error } {
+    if bs.eq(b"HTTP/1.1") {
+        return 1u8
+    }
+    if bs.eq(b"HTTP/1.0") {
+        return 0u8
+    }
+    fail Error.InvalidVersion("expected HTTP/1.1 or HTTP/1.0")
+}
+
+// ---------------------------------------------------------------------------
+// Request Encode / Incremental Decode
+// ---------------------------------------------------------------------------
+
+/// Encodes `req` as an HTTP/1.1 `CONNECT <authority> HTTP/1.1\r\n` request with `Host`, optional
+/// `Proxy-Authorization: Basic ...`, any custom headers, and terminating `\r\n`.
+pub fn encode_request(req: ConnectRequest) -> Vec<u8> fails { Error } {
+    if req.target.addr is .Domain(host) {
+        try {
+            socks.validate_domain(host)?
+        } catch {
+            socks.Error.InvalidDomain(msg) => fail Error.InvalidAuthority(msg),
+            err => fail Error.InvalidAuthority(std.text.show(err)),
+        }
+    }
+    let authority: str = req.target.authority()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("CONNECT ")
+    out.push_str(authority)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\n")
+    if req.auth is .Some(creds) {
+        let auth_val: str = encode_basic_auth(creds)?
+        out.push_str("Proxy-Authorization: ")
+        out.push_str(auth_val)
+        out.push_str("\r\n")
+    }
+    for h in req.headers {
+        validate_header_name(h.name)?
+        validate_header_value(h.value)?
+        if ascii_eq_ignore_case(h.name, b"Host") || ascii_eq_ignore_case(h.name, b"Proxy-Authorization") {
+            fail Error.InvalidHeader("Host and Proxy-Authorization must be set via ConnectRequest fields")
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if out.len() > MAX_HEADER_BYTES {
+        fail Error.HeaderTooLarge(out.len())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incrementally decodes an HTTP `CONNECT` request from `data`, returning `.Incomplete(min_needed)`
+/// until the complete `\r\n\r\n` terminator arrives and preserving any trailing tunneled bytes.
+pub fn decode_request(data: [u8]) -> socks.DecodeStatus<ConnectRequest> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(22u64)
+    }
+    // Fail fast if leading bytes cannot possibly start "CONNECT ".
+    let prefix: [u8; 8] = b"CONNECT "
+    let check_len: u64 = std.num.min<u64>(n, 8u64)
+    for i in 0u64..check_len {
+        if data[i] != prefix[i] {
+            fail Error.InvalidMethod("expected CONNECT method")
+        }
+    }
+    let (body_end, consumed): (u64, u64) = match find_header_end(data)? {
+        .Incomplete(need) => return .Incomplete(need),
+        .Complete(end_idx, total) => (end_idx, total),
+    }
+    // Locate end of request line (first `\r\n`).
+    let first_cr: u64 = std.bytes.find_byte(data, 0u64, body_end, '\r')
+    let req_line_end: u64 = if first_cr < body_end { first_cr } else { body_end }
+    let req_line: [u8] = data[0u64..req_line_end]
+    let sp1: u64 = std.bytes.find_byte(req_line, 0u64, req_line.len(), ' ')
+    if sp1 >= req_line.len() || !req_line[0u64..sp1].eq(b"CONNECT") {
+        fail Error.InvalidMethod("expected CONNECT method")
+    }
+    let sp2: u64 = std.bytes.find_byte(req_line, sp1 + 1u64, req_line.len(), ' ')
+    if sp2 >= req_line.len() {
+        fail Error.InvalidAuthority("request line missing HTTP version")
+    }
+    let auth_str: str = try {
+        std.text.from_utf8_slice(req_line[(sp1 + 1u64)..sp2])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidAuthority("authority is not valid UTF-8"),
+    }
+    let target: socks.Target = parse_authority(auth_str)?
+    let _minor: u8 = parse_http_version(req_line[(sp2 + 1u64)..req_line.len()])?
+
+    let auth: Option<BasicAuth> = .None
+    let seen_host: bool = false
+    let headers: Vec<Header> = []
+    if first_cr < body_end {
+        let pos: u64 = first_cr + 2u64
+        while pos < body_end {
+            let next_cr: u64 = std.bytes.find_byte(data, pos, body_end, '\r')
+            let line_end: u64 = if next_cr < body_end { next_cr } else { body_end }
+            let h: Header = parse_header_line(data[pos..line_end])?
+            if ascii_eq_ignore_case(h.name, b"Proxy-Authorization") {
+                if auth is .Some(_) {
+                    fail Error.InvalidAuth("duplicate Proxy-Authorization header")
+                }
+                auth = .Some(decode_basic_auth(h.value)?)
+            } else if ascii_eq_ignore_case(h.name, b"Host") {
+                if seen_host {
+                    fail Error.InvalidHeader("duplicate Host header")
+                }
+                seen_host = true
+                // Validate Host syntax (non-empty) and avoid duplicating the auto-generated Host.
+                if h.value.len() == 0u64 {
+                    fail Error.InvalidHeader("Host header must not be empty")
+                }
+            } else {
+                headers.push(h)
+            }
+            if next_cr < body_end {
+                pos = next_cr + 2u64
+            } else {
+                break
+            }
+        }
+    }
+    .Complete(ConnectRequest { target, auth, headers }, consumed)
+}
+
+// ---------------------------------------------------------------------------
+// Response Encode / Incremental Decode
+// ---------------------------------------------------------------------------
+
+/// Encodes `resp` as an HTTP/1.x status line (`HTTP/1.x CODE REASON\r\n`), headers, and `\r\n`.
+pub fn encode_response(resp: ConnectResponse) -> Vec<u8> fails { Error } {
+    if resp.http_minor > 1u8 {
+        fail Error.InvalidVersion("http_minor must be 0 or 1")
+    }
+    if resp.status_code < 100u16 || resp.status_code > 999u16 {
+        fail Error.InvalidStatusLine("HTTP status code must be 100..=999")
+    }
+    validate_header_value(resp.reason)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(if resp.http_minor == 0u8 { "HTTP/1.0 " } else { "HTTP/1.1 " })
+    out.push_u64(resp.status_code.to_u64())
+    out.push_byte(' ')
+    out.push_str(resp.reason)
+    out.push_str("\r\n")
+    for h in resp.headers {
+        validate_header_name(h.name)?
+        validate_header_value(h.value)?
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if out.len() > MAX_HEADER_BYTES {
+        fail Error.HeaderTooLarge(out.len())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_status_code(bs: [u8]) -> u16 fails { Error } {
+    if bs.len() != 3u64 {
+        fail Error.InvalidStatusLine("HTTP status code must be exactly 3 digits")
+    }
+    let d0: u8 = bs[0]
+    let d1: u8 = bs[1]
+    let d2: u8 = bs[2]
+    if d0 < '1' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        fail Error.InvalidStatusLine("HTTP status code must be digits 100..=999")
+    }
+    ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+}
+
+/// Incrementally decodes an HTTP/1.x `CONNECT` response (`200`, `407`, or error) from `data` up
+/// to `\r\n\r\n`, leaving any trailing tunneled application bytes untouched past `consumed`.
+pub fn decode_response(data: [u8]) -> socks.DecodeStatus<ConnectResponse> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(16u64)
+    }
+    // Fail fast if leading bytes cannot possibly start "HTTP/1.".
+    let prefix: [u8; 7] = b"HTTP/1."
+    let check_len: u64 = std.num.min<u64>(n, 7u64)
+    for i in 0u64..check_len {
+        if data[i] != prefix[i] {
+            fail Error.InvalidVersion("expected HTTP/1.0 or HTTP/1.1 response")
+        }
+    }
+    let (body_end, consumed): (u64, u64) = match find_header_end(data)? {
+        .Incomplete(need) => return .Incomplete(need),
+        .Complete(end_idx, total) => (end_idx, total),
+    }
+    let first_cr: u64 = std.bytes.find_byte(data, 0u64, body_end, '\r')
+    let status_line_end: u64 = if first_cr < body_end { first_cr } else { body_end }
+    let status_line: [u8] = data[0u64..status_line_end]
+    if status_line.len() < 12u64 || status_line[8] != ' ' {
+        fail Error.InvalidStatusLine("malformed HTTP status line")
+    }
+    let http_minor: u8 = parse_http_version(status_line[0u64..8u64])?
+    let status_code: u16 = parse_status_code(status_line[9u64..12u64])?
+    let reason: str = if status_line.len() == 12u64 {
+        ""
+    } else if status_line[12] == ' ' {
+        let r: str = try {
+            std.text.from_utf8_slice(status_line[13u64..status_line.len()])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidStatusLine("reason phrase is not valid UTF-8"),
+        }
+        validate_header_value(r)?
+        r
+    } else {
+        fail Error.InvalidStatusLine("expected space after HTTP status code")
+    }
+    let headers: Vec<Header> = []
+    if first_cr < body_end {
+        let pos: u64 = first_cr + 2u64
+        while pos < body_end {
+            let next_cr: u64 = std.bytes.find_byte(data, pos, body_end, '\r')
+            let line_end: u64 = if next_cr < body_end { next_cr } else { body_end }
+            headers.push(parse_header_line(data[pos..line_end])?)
+            if next_cr < body_end {
+                pos = next_cr + 2u64
+            } else {
+                break
+            }
+        }
+    }
+    .Complete(ConnectResponse { http_minor, status_code, reason, headers }, consumed)
+}

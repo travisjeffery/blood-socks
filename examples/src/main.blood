@@ -1,0 +1,270 @@
+/// Runnable loopback demonstration of `blood-socks`:
+/// 1. Live SOCKS5 TCP handshake with RFC 1929 username/password authentication and tunneled echo.
+/// 2. Live HAProxy PROXY Protocol v2 header with Authority + ALPN + Castagnoli CRC32C TLVs and
+///    pipelined application bytes preserved intact.
+/// 3. Live HTTP CONNECT tunnel handshake with 407 Proxy-Authenticate challenge, Basic Auth retry,
+///    and tunneled echo.
+namespace socks_examples
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn run_socks5_demo() needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, socks.Error, socks.net.Error } {
+    write_line("=== 1. SOCKS5 Loopback Handshake (RFC 1928 + RFC 1929 Auth) ===")?
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+    let target: socks.Target = socks.Target.new(socks.TargetAddr.domain("api.example.com")?, 443u16)
+
+    scope {
+        let server_task = fork {
+            let client_fd: std.os.Fd = try {
+                std.sys.Net.accept(listener)?
+            } catch {
+                err => fail socks.net.Error.Io(err),
+            }
+            let accepted: socks.net.AcceptedSocks5 = try {
+                socks.net.accept_socks5_handshake(
+                    client_fd,
+                    .RequireUsernamePassword,
+                    { creds => socks.verify_credentials(creds, "alice", "s3cr3t:pass") },
+                    { _req => .Ok(socks.Target.from_socket_addr(proxy_addr)) },
+                    3000u64,
+                )?
+            } catch {
+                err => {
+                    std.sys.Net.close_quiet(move client_fd)
+                    fail err
+                }
+            }
+            let tunnel: socks.net.Tunnel = socks.net.Tunnel.new(move client_fd, move accepted.leftover)
+            defer tunnel.close()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            let _ = tunnel.recv_timeout(mut rx, 128u64, 3000u64)?
+            tunnel.send_timeout(rx.view_of(), 3000u64)?
+            accepted.request
+        }
+
+        let client_res: Result<(socks.Reply, str), socks.net.Error> = try {
+            let conn: socks.net.Socks5Connection = socks.net.connect_via_socks5(
+                proxy_addr,
+                .Connect,
+                move target,
+                .UsernamePassword { username: "alice", password: "s3cr3t:pass" },
+                3000u64,
+            )?
+            let (tunnel, reply): (socks.net.Tunnel, socks.Reply) = conn.into_parts()
+            defer tunnel.close()
+            tunnel.send_timeout(b"hello-over-socks5", 3000u64)?
+            let echoed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let _ = tunnel.recv_timeout(mut echoed, 64u64, 3000u64)?
+            .Ok((reply, echoed.to_str() ?? ""))
+        } catch {
+            err => .Err(err),
+        }
+
+        let srv_res: Result<socks.Request, socks.net.Error> = server_task.join()
+        let (reply, echoed_str): (socks.Reply, str) = match client_res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+        let srv_req: socks.Request = match srv_res {
+            .Ok(r) => r,
+            .Err(err) => fail err,
+        }
+        assert echoed_str == "hello-over-socks5"
+        write_line("  [socks5]   authenticated & connected to ${srv_req.target.authority()} (bound=${reply.bound.authority()}, echo=\"${echoed_str}\")")?
+    }
+}
+
+priv fn run_proxy_proto_demo() needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, socks.proxy_proto.Error, socks.net.Error } {
+    write_line("=== 2. HAProxy PROXY Protocol v2 (Authority + ALPN + CRC32C TLVs) ===")?
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let server_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+    let alpn: Vec<u8> = b"h2"
+    let header: socks.proxy_proto.Header = socks.proxy_proto.Header.v2_ipv4(
+        .Stream,
+        std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 42u8]),
+        std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 10u8]),
+        54321u16,
+        443u16,
+        [
+            .Authority("edge.example.com"),
+            .Alpn(alpn),
+            .Crc32c(0u32),
+        ],
+    )
+    let wire: Vec<u8> = socks.proxy_proto.encode_v2(header)?
+    let combined: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    combined.push_str("GET /health HTTP/1.1\r\n\r\n")
+
+    scope {
+        let server_task = fork {
+            let conn_fd: std.os.Fd = try {
+                std.sys.Net.accept(listener)?
+            } catch {
+                err => fail socks.net.Error.Io(err),
+            }
+            defer std.sys.Net.close_quiet(move conn_fd)
+            socks.net.read_proxy_header(conn_fd, 3000u64)?
+        }
+
+        let send_res: Result<(), std.sys.IoError> = try {
+            let client_fd: std.os.Fd = std.sys.Net.connect(server_addr, .None)?
+            defer std.sys.Net.close_quiet(move client_fd)
+            std.sys.Net.send(client_fd, combined.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+
+        let srv_res: Result<socks.net.ProxyHeaderRead, socks.net.Error> = server_task.join()
+        if send_res is .Err(err) {
+            fail err
+        }
+        let read_res: socks.net.ProxyHeaderRead = match srv_res {
+            .Ok(r) => r,
+            .Err(err) => fail err,
+        }
+        let authority: str = read_res.header.authority() ?? "?"
+        let alpn_str: str = match read_res.header.alpn() {
+            .Some(bs) => std.text.from_utf8_slice(bs.view_of()) ?? "?",
+            .None => "?",
+        }
+        let crc_val: u32 = read_res.header.crc32c_value() ?? 0u32
+        let leftover_str: str = std.text.from_utf8_slice(read_res.leftover.view_of()) ?? ""
+        assert authority == "edge.example.com"
+        assert alpn_str == "h2"
+        assert leftover_str == "GET /health HTTP/1.1\r\n\r\n"
+        write_line("  [proxy-v2] authority=${authority}, alpn=${alpn_str}, crc32c=${crc_val}, leftover=${read_res.leftover.len()} bytes preserved")?
+    }
+}
+
+priv fn run_http_connect_demo() needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, socks.Error, socks.net.Error } {
+    write_line("=== 3. HTTP CONNECT Tunnel Handshake (407 Challenge -> Basic Auth -> 200) ===")?
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let proxy_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+    let target: socks.Target = socks.Target.new(socks.TargetAddr.domain("db.internal")?, 5432u16)
+
+    scope {
+        let server_task = fork {
+            // Connection 1: unauthenticated request receives 407 Proxy Authentication Required.
+            let fd1: std.os.Fd = try {
+                std.sys.Net.accept(listener)?
+            } catch {
+                err => fail socks.net.Error.Io(err),
+            }
+            let _ = try {
+                socks.net.accept_http_connect(
+                    fd1,
+                    { req =>
+                        match req.auth {
+                            .Some(a) if socks.http_connect.verify_basic_auth(a, "ops", "top:secret") => socks.http_connect.ConnectResponse.ok(),
+                            _ => socks.http_connect.ConnectResponse.proxy_auth_required("corp-proxy"),
+                        }
+                    },
+                    3000u64,
+                )?
+            } catch {
+                err => {
+                    std.sys.Net.close_quiet(move fd1)
+                    fail err
+                }
+            }
+            std.sys.Net.close_quiet(move fd1)
+
+            // Connection 2: authenticated request receives 200 Connection Established and echoes payload.
+            let fd2: std.os.Fd = try {
+                std.sys.Net.accept(listener)?
+            } catch {
+                err => fail socks.net.Error.Io(err),
+            }
+            let accepted: socks.net.AcceptedHttpConnect = try {
+                socks.net.accept_http_connect(
+                    fd2,
+                    { req =>
+                        match req.auth {
+                            .Some(a) if socks.http_connect.verify_basic_auth(a, "ops", "top:secret") => socks.http_connect.ConnectResponse.ok(),
+                            _ => socks.http_connect.ConnectResponse.proxy_auth_required("corp-proxy"),
+                        }
+                    },
+                    3000u64,
+                )?
+            } catch {
+                err => {
+                    std.sys.Net.close_quiet(move fd2)
+                    fail err
+                }
+            }
+            let tunnel: socks.net.Tunnel = socks.net.Tunnel.new(move fd2, move accepted.leftover)
+            defer tunnel.close()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            let _ = tunnel.recv_timeout(mut rx, 128u64, 3000u64)?
+            tunnel.send_timeout(rx.view_of(), 3000u64)?
+            accepted.request.target.authority()
+        }
+
+        let client_res: Result<(str, str), socks.net.Error> = try {
+            // Step 1: try without auth and verify 407 challenge.
+            let unauth_req: socks.http_connect.ConnectRequest = socks.http_connect.ConnectRequest {
+                target: target.clone(),
+            }
+            let challenge_realm: str = try {
+                let unexpected: socks.net.HttpConnectConnection = socks.net.connect_via_http_proxy(proxy_addr, unauth_req, 3000u64)?
+                unexpected.close()
+                ""
+            } catch {
+                socks.net.Error.HttpProxyAuthRequired { response } => response.proxy_authenticate() ?? "",
+                err => fail err,
+            }
+
+            // Step 2: retry with Basic credentials and exchange tunneled bytes.
+            let auth_req: socks.http_connect.ConnectRequest = socks.http_connect.ConnectRequest {
+                target: move target,
+                auth: .Some(socks.http_connect.BasicAuth { username: "ops", password: "top:secret" }),
+                headers: [socks.http_connect.Header { name: "User-Agent", value: "blood-socks/0.1.0" }],
+            }
+            let conn: socks.net.HttpConnectConnection = socks.net.connect_via_http_proxy(proxy_addr, auth_req, 3000u64)?
+            let (tunnel, resp): (socks.net.Tunnel, socks.http_connect.ConnectResponse) = conn.into_parts()
+            defer tunnel.close()
+            assert resp.status_code == 200u16
+            tunnel.send_timeout(b"hello-over-http-connect", 3000u64)?
+            let echoed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let _ = tunnel.recv_timeout(mut echoed, 64u64, 3000u64)?
+            .Ok((challenge_realm, echoed.to_str() ?? ""))
+        } catch {
+            err => .Err(err),
+        }
+
+        let srv_res: Result<str, socks.net.Error> = server_task.join()
+        let (challenge_realm, echoed_str): (str, str) = match client_res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+        let srv_target: str = match srv_res {
+            .Ok(t) => t,
+            .Err(err) => fail err,
+        }
+        assert challenge_realm == "Basic realm=\"corp-proxy\""
+        assert echoed_str == "hello-over-http-connect"
+        write_line("  [connect]  challenged (${challenge_realm}), retried with Basic auth -> 200 to ${srv_target}, echo=\"${echoed_str}\"")?
+    }
+}
+
+/// Entry point running live loopback demonstrations for SOCKS5, PROXY Protocol v2, and HTTP CONNECT.
+pub fn main() needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, socks.Error, socks.proxy_proto.Error, socks.net.Error } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_socks5_demo()?
+        run_proxy_proto_demo()?
+        run_http_connect_demo()?
+    }
+    write_line("All blood-socks demonstrations completed cleanly.")?
+}

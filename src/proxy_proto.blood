@@ -1,0 +1,1138 @@
+/// Pure Sans-I/O HAProxy PROXY Protocol v1 (text) and v2 (binary + TLVs + CRC32C) wire codec
+/// (`caps: []`), with incremental streaming auto-detection and zero-allocation Castagnoli CRC32C
+/// verification.
+namespace socks.proxy_proto
+
+/// PROXY Protocol v1 ASCII signature prefix (`"PROXY "`, 6 bytes).
+pub const V1_PREFIX: [u8; 6] = b"PROXY "
+
+/// Maximum valid byte length of a PROXY Protocol v1 header including trailing `\r\n` (Spec §2.1).
+pub const V1_MAX_LEN: u64 = 107u64
+
+/// PROXY Protocol v2 12-byte binary signature (`\r\n\r\n\0\r\nQUIT\n`, Spec §2.2).
+pub const V2_SIGNATURE: [u8; 12] = [
+    0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8,
+    0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8,
+]
+
+/// Fixed size of the PROXY Protocol v2 binary header prefix (12-byte signature + 4 header bytes).
+pub const V2_HEADER_LEN: u64 = 16u64
+
+/// Fixed size of each Unix socket path field in a v2 `AF_UNIX` address block (108 bytes).
+pub const V2_UNIX_ADDR_LEN: u64 = 108u64
+
+/// Maximum allowed length of a `PP2_TYPE_UNIQUE_ID` TLV value (128 bytes per Spec §2.2.2).
+pub const MAX_UNIQUE_ID_LEN: u64 = 128u64
+
+/// Standard PROXY Protocol v2 TLV type identifiers (Spec §2.2.2).
+pub const PP2_TYPE_ALPN: u8 = 0x01u8
+/// UTF-8 hostname / SNI authority TLV (`0x02`).
+pub const PP2_TYPE_AUTHORITY: u8 = 0x02u8
+/// 32-bit Castagnoli CRC32C checksum TLV (`0x03`).
+pub const PP2_TYPE_CRC32C: u8 = 0x03u8
+/// No-op alignment padding TLV (`0x04`).
+pub const PP2_TYPE_NOOP: u8 = 0x04u8
+/// Opaque connection unique identifier TLV (`0x05`, up to 128 bytes).
+pub const PP2_TYPE_UNIQUE_ID: u8 = 0x05u8
+/// TLS/SSL metadata container TLV (`0x20`).
+pub const PP2_TYPE_SSL: u8 = 0x20u8
+/// TLS protocol version sub-TLV inside `PP2_TYPE_SSL` (`0x21`).
+pub const PP2_SUBTYPE_SSL_VERSION: u8 = 0x21u8
+/// Client certificate Common Name sub-TLV inside `PP2_TYPE_SSL` (`0x22`).
+pub const PP2_SUBTYPE_SSL_CN: u8 = 0x22u8
+/// Negotiated TLS cipher sub-TLV inside `PP2_TYPE_SSL` (`0x23`).
+pub const PP2_SUBTYPE_SSL_CIPHER: u8 = 0x23u8
+/// Signature algorithm sub-TLV inside `PP2_TYPE_SSL` (`0x24`).
+pub const PP2_SUBTYPE_SSL_SIG_ALG: u8 = 0x24u8
+/// Key algorithm sub-TLV inside `PP2_TYPE_SSL` (`0x25`).
+pub const PP2_SUBTYPE_SSL_KEY_ALG: u8 = 0x25u8
+/// Negotiated key-exchange group sub-TLV inside `PP2_TYPE_SSL` (`0x26`).
+pub const PP2_SUBTYPE_SSL_GROUP: u8 = 0x26u8
+/// Negotiated signature scheme sub-TLV inside `PP2_TYPE_SSL` (`0x27`).
+pub const PP2_SUBTYPE_SSL_SIG_SCHEME: u8 = 0x27u8
+/// Network namespace name TLV (`0x30`).
+pub const PP2_TYPE_NETNS: u8 = 0x30u8
+
+/// `PP2_TYPE_SSL` client bitmask: client connected over SSL/TLS (`0x01`).
+pub const PP2_CLIENT_SSL: u8 = 0x01u8
+/// `PP2_TYPE_SSL` client bitmask: client provided a certificate over the current connection (`0x02`).
+pub const PP2_CLIENT_CERT_CONN: u8 = 0x02u8
+/// `PP2_TYPE_SSL` client bitmask: client provided a certificate at least once over the TLS session (`0x04`).
+pub const PP2_CLIENT_CERT_SESS: u8 = 0x04u8
+
+/// Detected or requested HAProxy PROXY Protocol version.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Version {
+    /// Text-based PROXY Protocol version 1 (`"PROXY ..."`).
+    V1,
+    /// Binary PROXY Protocol version 2 (`\r\n\r\n\0\r\nQUIT\n`).
+    V2,
+}
+
+/// PROXY Protocol v2 command nibble (Spec §2.2).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Command {
+    /// `0x0`: Connection established locally by the proxy (e.g., health check).
+    Local,
+    /// `0x1`: Connection established on behalf of another node (proxied client).
+    Proxy,
+}
+
+/// PROXY Protocol address family (`AF_*`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AddressFamily {
+    /// `0x0`: Unspecified (`AF_UNSPEC`).
+    Unspec,
+    /// `0x1`: IPv4 (`AF_INET`).
+    Inet,
+    /// `0x2`: IPv6 (`AF_INET6`).
+    Inet6,
+    /// `0x3`: Unix domain socket (`AF_UNIX`).
+    Unix,
+}
+
+/// PROXY Protocol transport protocol (`SOCK_*`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TransportProtocol {
+    /// `0x0`: Unspecified transport.
+    Unspec,
+    /// `0x1`: Stream transport (`TCP` / `SOCK_STREAM`).
+    Stream,
+    /// `0x2`: Datagram transport (`UDP` / `SOCK_DGRAM`).
+    Dgram,
+}
+
+/// Source and destination endpoints carried in a PROXY Protocol header.
+@derive(Eq, Show)
+pub enum ProxyAddress {
+    /// Unspecified address (`UNKNOWN` in v1 or `AF_UNSPEC` in v2).
+    Unspec,
+    /// IPv4 source and destination endpoints.
+    Ipv4 {
+        /// Source IPv4 address.
+        src_ip: std.sys.Ipv4Addr,
+        /// Destination IPv4 address.
+        dst_ip: std.sys.Ipv4Addr,
+        /// Source port.
+        src_port: u16,
+        /// Destination port.
+        dst_port: u16,
+    },
+    /// IPv6 source and destination endpoints.
+    Ipv6 {
+        /// Source IPv6 address.
+        src_ip: std.sys.Ipv6Addr,
+        /// Destination IPv6 address.
+        dst_ip: std.sys.Ipv6Addr,
+        /// Source port.
+        src_port: u16,
+        /// Destination port.
+        dst_port: u16,
+    },
+    /// Unix domain socket paths (up to 108 bytes each, NUL-padded on the wire).
+    Unix {
+        /// Source Unix path.
+        src_path: str,
+        /// Destination Unix path.
+        dst_path: str,
+    },
+}
+
+/// Nested sub-TLV carried inside a `PP2_TYPE_SSL` (`0x20`) TLV.
+@derive(Eq, Show)
+pub enum SslSubTlv {
+    /// `0x21`: Negotiated TLS version string (e.g. `"TLSv1.3"`).
+    Version(str),
+    /// `0x22`: Client certificate Common Name (UTF-8).
+    Cn(str),
+    /// `0x23`: Negotiated cipher suite string.
+    Cipher(str),
+    /// `0x24`: Signature algorithm string.
+    SigAlg(str),
+    /// `0x25`: Key algorithm string.
+    KeyAlg(str),
+    /// `0x26`: Key-exchange group string.
+    Group(str),
+    /// `0x27`: Signature scheme string.
+    SigScheme(str),
+    /// Any other unrecognized SSL sub-TLV.
+    Custom {
+        /// Sub-TLV type byte.
+        kind: u8,
+        /// Raw sub-TLV value bytes.
+        value: Vec<u8>,
+    },
+}
+
+/// Parsed `PP2_TYPE_SSL` (`0x20`) TLV payload (`client` flags, `verify` code, and nested sub-TLVs).
+@derive(Eq, Show)
+pub struct SslInfo {
+    /// Client TLS bitmask (`PP2_CLIENT_SSL`, `PP2_CLIENT_CERT_CONN`, `PP2_CLIENT_CERT_SESS`).
+    pub client: u8,
+    /// Certificate verification result (`0` = verified, non-zero = verification error code).
+    pub verify: u32,
+    /// Nested SSL metadata sub-TLVs.
+    pub sub_tlvs: Vec<SslSubTlv>,
+}
+
+/// Type-Length-Value extension carried at the end of a PROXY Protocol v2 header (Spec §2.2.2).
+@derive(Eq, Show)
+pub enum Tlv {
+    /// `0x01`: Application-Layer Protocol Negotiation bytes (e.g. `b"h2"`).
+    Alpn(Vec<u8>),
+    /// `0x02`: UTF-8 hostname / SNI authority.
+    Authority(str),
+    /// `0x03`: 32-bit Castagnoli CRC32C checksum of the entire v2 header.
+    Crc32c(u32),
+    /// `0x04`: Alignment padding bytes to be ignored by receivers.
+    Noop(Vec<u8>),
+    /// `0x05`: Opaque unique connection identifier (`0..=128` bytes).
+    UniqueId(Vec<u8>),
+    /// `0x20`: Structured SSL/TLS metadata and sub-TLVs.
+    Ssl(SslInfo),
+    /// `0x30`: Network namespace name.
+    Netns(str),
+    /// Any other custom/vendor TLV (`kind` + raw `value` bytes).
+    Custom {
+        /// TLV type byte.
+        kind: u8,
+        /// Raw TLV value bytes.
+        value: Vec<u8>,
+    },
+}
+
+/// Constructs a zero-filled `PP2_TYPE_NOOP` padding TLV of `len` bytes.
+pub fn Tlv.noop(len: u16) -> Tlv {
+    .Noop(Vec.filled<u8>(len.to_u64(), 0u8))
+}
+
+/// Decoded or constructed HAProxy PROXY Protocol v1 or v2 header.
+@derive(Eq, Show)
+pub struct Header {
+    /// Protocol version (`V1` or `V2`).
+    pub version: Version,
+    /// Proxy command (`Proxy` or `Local`; v1 always decodes as `Proxy`).
+    pub command: Command,
+    /// Address family (`Unspec`, `Inet`, `Inet6`, or `Unix`).
+    pub family: AddressFamily,
+    /// Transport protocol (`Unspec`, `Stream`, or `Dgram`).
+    pub protocol: TransportProtocol,
+    /// Source and destination endpoints.
+    pub address: ProxyAddress,
+    /// PROXY Protocol v2 TLVs (always empty for v1).
+    pub tlvs: Vec<Tlv>,
+}
+
+/// Recoverable HAProxy PROXY Protocol v1/v2 encoding and decoding errors.
+@derive(Eq, Show)
+pub enum Error {
+    /// Input bytes match neither the v1 `"PROXY "` prefix nor the v2 12-byte binary signature.
+    InvalidSignature,
+    /// PROXY Protocol v1 header exceeded the 107-byte specification limit.
+    HeaderTooLong(u64),
+    /// Malformed PROXY Protocol v1 line, delimiter, IP literal, or port number.
+    InvalidV1Header(str),
+    /// Unsupported PROXY Protocol v2 version nibble (expected `2`).
+    InvalidVersion(u8),
+    /// Unknown PROXY Protocol v2 command nibble (`> 1`).
+    InvalidCommand(u8),
+    /// Unknown or inconsistent address family (`> 3`).
+    InvalidAddressFamily(u8),
+    /// Unknown or inconsistent transport protocol (`> 2`).
+    InvalidTransportProtocol(u8),
+    /// Declared v2 payload length is smaller than the required address block for `family`.
+    TruncatedAddress {
+        /// Minimum address bytes required for the declared family.
+        expected: u64,
+        /// Payload length declared in the v2 header.
+        actual: u64,
+    },
+    /// Invalid Unix domain path (too long, contains NUL, or invalid UTF-8).
+    InvalidUnixPath(str),
+    /// Malformed, truncated, oversized, or duplicate TLV entry.
+    InvalidTlv(str),
+    /// `PP2_TYPE_CRC32C` checksum did not match the computed Castagnoli CRC32C of the v2 header.
+    Crc32cMismatch {
+        /// Checksum carried in the received `PP2_TYPE_CRC32C` TLV.
+        expected: u32,
+        /// Checksum computed over the received header with the checksum slot zeroed.
+        actual: u32,
+    },
+    /// Feature requested on encode is not representable in PROXY Protocol v1 (e.g., UDP, Unix, TLVs).
+    UnsupportedInV1(str),
+    /// `Header.family` and `Header.address` variant disagree, or payload exceeds v2 65535-byte limit.
+    InvalidHeader(str),
+}
+
+// ---------------------------------------------------------------------------
+// Convenience Header constructors and TLV accessors
+// ---------------------------------------------------------------------------
+
+/// Builds a PROXY Protocol v1 `TCP4` header.
+pub fn Header.v1_tcp4(
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> Header {
+    Header {
+        version: .V1,
+        command: .Proxy,
+        family: .Inet,
+        protocol: .Stream,
+        address: .Ipv4 { src_ip, dst_ip, src_port, dst_port },
+        tlvs: [],
+    }
+}
+
+/// Builds a PROXY Protocol v1 `TCP6` header.
+pub fn Header.v1_tcp6(
+    src_ip: std.sys.Ipv6Addr,
+    dst_ip: std.sys.Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> Header {
+    Header {
+        version: .V1,
+        command: .Proxy,
+        family: .Inet6,
+        protocol: .Stream,
+        address: .Ipv6 { src_ip, dst_ip, src_port, dst_port },
+        tlvs: [],
+    }
+}
+
+/// Builds a PROXY Protocol v1 `UNKNOWN` header.
+pub fn Header.v1_unknown() -> Header {
+    Header {
+        version: .V1,
+        command: .Proxy,
+        family: .Unspec,
+        protocol: .Unspec,
+        address: .Unspec,
+        tlvs: [],
+    }
+}
+
+/// Builds a PROXY Protocol v2 `LOCAL` header (`AF_UNSPEC` / `UNSPEC`) with optional `tlvs`.
+pub fn Header.v2_local(move tlvs: Vec<Tlv>) -> Header {
+    Header {
+        version: .V2,
+        command: .Local,
+        family: .Unspec,
+        protocol: .Unspec,
+        address: .Unspec,
+        tlvs,
+    }
+}
+
+/// Builds a PROXY Protocol v2 `PROXY` IPv4 header (`Stream` or `Dgram`) with `tlvs`.
+pub fn Header.v2_ipv4(
+    protocol: TransportProtocol,
+    src_ip: std.sys.Ipv4Addr,
+    dst_ip: std.sys.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    move tlvs: Vec<Tlv>,
+) -> Header {
+    Header {
+        version: .V2,
+        command: .Proxy,
+        family: .Inet,
+        protocol,
+        address: .Ipv4 { src_ip, dst_ip, src_port, dst_port },
+        tlvs,
+    }
+}
+
+/// Builds a PROXY Protocol v2 `PROXY` IPv6 header (`Stream` or `Dgram`) with `tlvs`.
+pub fn Header.v2_ipv6(
+    protocol: TransportProtocol,
+    src_ip: std.sys.Ipv6Addr,
+    dst_ip: std.sys.Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    move tlvs: Vec<Tlv>,
+) -> Header {
+    Header {
+        version: .V2,
+        command: .Proxy,
+        family: .Inet6,
+        protocol,
+        address: .Ipv6 { src_ip, dst_ip, src_port, dst_port },
+        tlvs,
+    }
+}
+
+/// Builds a PROXY Protocol v2 `PROXY` Unix-domain header (`Stream` or `Dgram`) with `tlvs`.
+pub fn Header.v2_unix(
+    protocol: TransportProtocol,
+    src_path: str,
+    dst_path: str,
+    move tlvs: Vec<Tlv>,
+) -> Header {
+    Header {
+        version: .V2,
+        command: .Proxy,
+        family: .Unix,
+        protocol,
+        address: .Unix {
+            src_path: src_path.clone(),
+            dst_path: dst_path.clone(),
+        },
+        tlvs,
+    }
+}
+
+/// Returns the first `PP2_TYPE_AUTHORITY` TLV value on `header`, if present.
+pub fn Header.authority(header: Header) -> Option<str> {
+    for tlv in header.tlvs {
+        if tlv is .Authority(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first `PP2_TYPE_ALPN` TLV bytes on `header`, if present.
+pub fn Header.alpn(header: Header) -> Option<Vec<u8>> {
+    for tlv in header.tlvs {
+        if tlv is .Alpn(bytes) {
+            return .Some(bytes.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the verified `PP2_TYPE_CRC32C` checksum on `header`, if present.
+pub fn Header.crc32c_value(header: Header) -> Option<u32> {
+    for tlv in header.tlvs {
+        if tlv is .Crc32c(val) {
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+/// Returns the first `PP2_TYPE_SSL` TLV payload on `header`, if present.
+pub fn Header.ssl(header: Header) -> Option<SslInfo> {
+    for tlv in header.tlvs {
+        if tlv is .Ssl(info) {
+            return .Some(info.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first `PP2_TYPE_UNIQUE_ID` TLV bytes on `header`, if present.
+pub fn Header.unique_id(header: Header) -> Option<Vec<u8>> {
+    for tlv in header.tlvs {
+        if tlv is .UniqueId(uid) {
+            return .Some(uid.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first `PP2_TYPE_NETNS` TLV value on `header`, if present.
+pub fn Header.netns(header: Header) -> Option<str> {
+    for tlv in header.tlvs {
+        if tlv is .Netns(ns) {
+            return .Some(ns.clone())
+        }
+    }
+    .None
+}
+
+/// Computes the Castagnoli CRC-32C checksum (RFC 4960 Appendix B / `PP2_TYPE_CRC32C`) of `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    std.hash.crc32c(data)
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detection (v1 vs v2)
+// ---------------------------------------------------------------------------
+
+priv fn matches_prefix(data: [u8], sig: [u8]) -> bool {
+    let check: u64 = std.num.min<u64>(data.len(), sig.len())
+    for i in 0u64..check {
+        if data[i] != sig[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Incrementally auto-detects whether `data` starts with a PROXY Protocol v1 (`"PROXY "`) or v2
+/// (12-byte binary signature) header, failing fast on the first mismatching byte.
+pub fn detect_version(data: [u8]) -> socks.DecodeStatus<Version> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(6u64)
+    }
+    if matches_prefix(data, V1_PREFIX) {
+        if n >= 6u64 {
+            return .Complete(.V1, 6u64)
+        }
+        return .Incomplete(6u64 - n)
+    }
+    if matches_prefix(data, V2_SIGNATURE) {
+        if n >= 12u64 {
+            return .Complete(.V2, 12u64)
+        }
+        return .Incomplete(12u64 - n)
+    }
+    fail Error.InvalidSignature
+}
+
+// ---------------------------------------------------------------------------
+// PROXY Protocol v1 (Text Codec)
+// ---------------------------------------------------------------------------
+
+priv fn parse_strict_port(bs: [u8]) -> u16 fails { Error } {
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 5u64 {
+        fail Error.InvalidV1Header("invalid port length")
+    }
+    let b0: u8 = bs[0]
+    if b0 < '0' || b0 > '9' {
+        fail Error.InvalidV1Header("port contains non-digit byte")
+    }
+    if b0 == '0' {
+        if n > 1u64 {
+            fail Error.InvalidV1Header("port must not contain leading zeroes")
+        }
+        return 0u16
+    }
+    let acc: u64 = (b0 - '0').to_u64()
+    for i in 1u64..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' {
+            fail Error.InvalidV1Header("port contains non-digit byte")
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 {
+            fail Error.InvalidV1Header("port exceeds 65535")
+        }
+    }
+    acc.to_u16()
+}
+
+priv fn split_four_space_fields(bs: [u8]) -> (u64, u64, u64) fails { Error } {
+    let n: u64 = bs.len()
+    let s1: u64 = std.bytes.find_byte(bs, 0u64, n, ' ')
+    if s1 == 0u64 || s1 >= n {
+        fail Error.InvalidV1Header("expected 4 space-separated endpoint fields")
+    }
+    let s2: u64 = std.bytes.find_byte(bs, s1 + 1u64, n, ' ')
+    if s2 == s1 + 1u64 || s2 >= n {
+        fail Error.InvalidV1Header("expected 4 space-separated endpoint fields")
+    }
+    let s3: u64 = std.bytes.find_byte(bs, s2 + 1u64, n, ' ')
+    if s3 == s2 + 1u64 || s3 >= n {
+        fail Error.InvalidV1Header("expected 4 space-separated endpoint fields")
+    }
+    if s3 + 1u64 >= n {
+        fail Error.InvalidV1Header("missing destination port")
+    }
+    let s4: u64 = std.bytes.find_byte(bs, s3 + 1u64, n, ' ')
+    if s4 < n {
+        fail Error.InvalidV1Header("unexpected extra space or trailing field")
+    }
+    (s1, s2, s3)
+}
+
+/// Incrementally decodes a PROXY Protocol v1 text header from `data`, enforcing the 107-byte
+/// length limit, strict `\r\n` framing, strict IPv4/IPv6 syntax, and no leading zeroes on ports.
+pub fn decode_v1(data: [u8]) -> socks.DecodeStatus<Header> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(15u64)
+    }
+    if !matches_prefix(data, V1_PREFIX) {
+        fail Error.InvalidSignature
+    }
+    if n < 6u64 {
+        return .Incomplete(15u64 - n)
+    }
+    let scan_limit: u64 = std.num.min<u64>(n, V1_MAX_LEN)
+    let crlf_at: Option<u64> = .None
+    for i in 6u64..scan_limit {
+        let b: u8 = data[i]
+        if b == '\n' {
+            fail Error.InvalidV1Header("bare LF without preceding CR")
+        }
+        if b == '\r' {
+            if i + 1u64 >= V1_MAX_LEN {
+                fail Error.HeaderTooLong(i + 2u64)
+            }
+            if i + 1u64 >= n {
+                return .Incomplete(1u64)
+            }
+            if data[i + 1u64] != '\n' {
+                fail Error.InvalidV1Header("CR not immediately followed by LF")
+            }
+            crlf_at = .Some(i)
+            break
+        }
+    }
+    let .Some(line_end) = crlf_at else {
+        if n >= V1_MAX_LEN {
+            fail Error.HeaderTooLong(n)
+        }
+        return .Incomplete(2u64)
+    }
+    let consumed: u64 = line_end + 2u64
+    let rest: [u8] = data[6u64..line_end]
+    let rlen: u64 = rest.len()
+    if rlen >= 7u64 && rest[0u64..7u64].eq(b"UNKNOWN") {
+        if rlen == 7u64 || rest[7] == ' ' {
+            return .Complete(Header.v1_unknown(), consumed)
+        }
+        fail Error.InvalidV1Header("invalid UNKNOWN protocol token")
+    }
+    if rlen >= 5u64 && rest[0u64..5u64].eq(b"TCP4 ") {
+        let fields: [u8] = rest[5u64..rlen]
+        let (s1, s2, s3): (u64, u64, u64) = split_four_space_fields(fields)?
+        let src_ip: std.sys.Ipv4Addr = try {
+            std.sys.Ipv4Addr.parse_bytes(fields[0u64..s1])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidV1Header("invalid IPv4 source address"),
+        }
+        let dst_ip: std.sys.Ipv4Addr = try {
+            std.sys.Ipv4Addr.parse_bytes(fields[(s1 + 1u64)..s2])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidV1Header("invalid IPv4 destination address"),
+        }
+        let src_port: u16 = parse_strict_port(fields[(s2 + 1u64)..s3])?
+        let dst_port: u16 = parse_strict_port(fields[(s3 + 1u64)..fields.len()])?
+        return .Complete(Header.v1_tcp4(src_ip, dst_ip, src_port, dst_port), consumed)
+    }
+    if rlen >= 5u64 && rest[0u64..5u64].eq(b"TCP6 ") {
+        let fields: [u8] = rest[5u64..rlen]
+        let (s1, s2, s3): (u64, u64, u64) = split_four_space_fields(fields)?
+        let src_ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse_bytes(fields[0u64..s1])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidV1Header("invalid IPv6 source address"),
+        }
+        let dst_ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse_bytes(fields[(s1 + 1u64)..s2])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidV1Header("invalid IPv6 destination address"),
+        }
+        let src_port: u16 = parse_strict_port(fields[(s2 + 1u64)..s3])?
+        let dst_port: u16 = parse_strict_port(fields[(s3 + 1u64)..fields.len()])?
+        return .Complete(Header.v1_tcp6(src_ip, dst_ip, src_port, dst_port), consumed)
+    }
+    fail Error.InvalidV1Header("protocol must be TCP4, TCP6, or UNKNOWN")
+}
+
+/// Encodes `header` as a PROXY Protocol v1 text header (`TCP4`, `TCP6`, or `UNKNOWN`).
+pub fn encode_v1(header: Header) -> Vec<u8> fails { Error } {
+    if header.tlvs.len() > 0u64 {
+        fail Error.UnsupportedInV1("PROXY Protocol v1 does not support TLVs")
+    }
+    if header.protocol is .Dgram {
+        fail Error.UnsupportedInV1("PROXY Protocol v1 only supports TCP or UNKNOWN")
+    }
+    let family_matches: bool = match header.family {
+        .Unspec => header.address is .Unspec,
+        .Inet => header.address is .Ipv4 { .. },
+        .Inet6 => header.address is .Ipv6 { .. },
+        .Unix => header.address is .Unix { .. },
+    }
+    if !family_matches {
+        fail Error.InvalidHeader("Header.family does not match Header.address variant")
+    }
+    if header.command is .Local || header.address is .Unspec {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64)
+        out.push_str("PROXY UNKNOWN\r\n")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if !(header.protocol is .Stream) {
+        fail Error.InvalidHeader("PROXY Protocol v1 TCP4/TCP6 requires Stream transport protocol")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(V1_MAX_LEN)
+    match header.address {
+        .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+            out.push_str("PROXY TCP4 ")
+            out.push_str(src_ip.text())
+            out.push_byte(' ')
+            out.push_str(dst_ip.text())
+            out.push_byte(' ')
+            out.push_u64(src_port.to_u64())
+            out.push_byte(' ')
+            out.push_u64(dst_port.to_u64())
+            out.push_str("\r\n")
+        }
+        .Ipv6 { src_ip, dst_ip, src_port, dst_port } => {
+            out.push_str("PROXY TCP6 ")
+            out.push_str(src_ip.text())
+            out.push_byte(' ')
+            out.push_str(dst_ip.text())
+            out.push_byte(' ')
+            out.push_u64(src_port.to_u64())
+            out.push_byte(' ')
+            out.push_u64(dst_port.to_u64())
+            out.push_str("\r\n")
+        }
+        .Unix { .. } => fail Error.UnsupportedInV1("PROXY Protocol v1 does not support AF_UNIX"),
+        .Unspec => out.push_str("PROXY UNKNOWN\r\n"),
+    }
+    if out.len() > V1_MAX_LEN {
+        fail Error.HeaderTooLong(out.len())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// PROXY Protocol v2 (Binary + TLV + CRC32C Codec)
+// ---------------------------------------------------------------------------
+
+priv fn decode_unix_path(slot: [u8]) -> str fails { Error } {
+    let end: u64 = std.bytes.find_byte(slot, 0u64, slot.len(), 0u8)
+    if end == 0u64 {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(slot[0u64..end])?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUnixPath("Unix socket path is not valid UTF-8"),
+    }
+}
+
+priv fn push_unix_path(mut out: std.bytes.Bytes, path: str) fails { Error } {
+    let n: u64 = path.len()
+    if n > V2_UNIX_ADDR_LEN {
+        fail Error.InvalidUnixPath("Unix socket path exceeds 108 bytes")
+    }
+    for i in 0u64..n {
+        if path.byte(i) == 0u8 {
+            fail Error.InvalidUnixPath("Unix socket path must not contain interior NUL bytes")
+        }
+    }
+    out.push_str(path)
+    for _ in n..V2_UNIX_ADDR_LEN {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn copy_bytes(val: [u8]) -> Vec<u8> {
+    if val.len() == 0u64 {
+        return []
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val.len())
+    b.push_bytes(val)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_utf8_tlv(bytes: [u8], msg: str) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidTlv(msg.clone()),
+    }
+}
+
+priv fn decode_ssl_sub_tlvs(data: [u8]) -> Vec<SslSubTlv> fails { Error } {
+    let out: Vec<SslSubTlv> = []
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        if n - pos < 3u64 {
+            fail Error.InvalidTlv("truncated SSL sub-TLV header")
+        }
+        let kind: u8 = data[pos]
+        let vlen: u64 = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+        let vstart: u64 = pos + 3u64
+        if vlen > n - vstart {
+            fail Error.InvalidTlv("truncated SSL sub-TLV value")
+        }
+        let val: [u8] = data[vstart..(vstart + vlen)]
+        let sub: SslSubTlv = match kind {
+            0x21u8 => .Version(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_VERSION is not valid UTF-8")?),
+            0x22u8 => .Cn(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_CN is not valid UTF-8")?),
+            0x23u8 => .Cipher(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_CIPHER is not valid UTF-8")?),
+            0x24u8 => .SigAlg(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_SIG_ALG is not valid UTF-8")?),
+            0x25u8 => .KeyAlg(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_KEY_ALG is not valid UTF-8")?),
+            0x26u8 => .Group(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_GROUP is not valid UTF-8")?),
+            0x27u8 => .SigScheme(decode_utf8_tlv(val, "PP2_SUBTYPE_SSL_SIG_SCHEME is not valid UTF-8")?),
+            other => .Custom { kind: other, value: copy_bytes(val) },
+        }
+        out.push(sub)
+        pos = vstart + vlen
+    }
+    out
+}
+
+priv fn push_tlv_header(mut out: std.bytes.Bytes, kind: u8, vlen: u64) fails { Error } {
+    if vlen > 65535u64 {
+        fail Error.InvalidTlv("TLV value exceeds 65535 bytes")
+    }
+    out.push_byte(kind)
+    out.push_u16_be(vlen.to_u16())
+}
+
+priv fn encode_ssl_info(info: SslInfo) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(info.client)
+    out.push_u32_be(info.verify)
+    for sub in info.sub_tlvs {
+        match sub {
+            .Version(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_VERSION, s.len())?
+                out.push_str(s)
+            }
+            .Cn(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_CN, s.len())?
+                out.push_str(s)
+            }
+            .Cipher(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_CIPHER, s.len())?
+                out.push_str(s)
+            }
+            .SigAlg(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_SIG_ALG, s.len())?
+                out.push_str(s)
+            }
+            .KeyAlg(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_KEY_ALG, s.len())?
+                out.push_str(s)
+            }
+            .Group(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_GROUP, s.len())?
+                out.push_str(s)
+            }
+            .SigScheme(s) => {
+                push_tlv_header(mut out, PP2_SUBTYPE_SSL_SIG_SCHEME, s.len())?
+                out.push_str(s)
+            }
+            .Custom { kind, value } => {
+                push_tlv_header(mut out, kind, value.len())?
+                out.push_bytes(value.view_of())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn verify_v2_crc32c(header_bytes: [u8], crc_val_offset: u64, wire_crc: u32) fails { Error } {
+    let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let c1: u32 = std.hash.crc32c(header_bytes[0u64..crc_val_offset])
+    let c2: u32 = std.hash.crc32c_from(c1, zeros)
+    let computed: u32 = std.hash.crc32c_from(c2, header_bytes[(crc_val_offset + 4u64)..header_bytes.len()])
+    if computed != wire_crc {
+        fail Error.Crc32cMismatch { expected: wire_crc, actual: computed }
+    }
+}
+
+/// Incrementally decodes a PROXY Protocol v2 binary header (including address block, TLVs, SSL
+/// sub-TLVs, and Castagnoli `PP2_TYPE_CRC32C` verification) from `data`.
+pub fn decode_v2(data: [u8]) -> socks.DecodeStatus<Header> fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return .Incomplete(V2_HEADER_LEN)
+    }
+    if !matches_prefix(data, V2_SIGNATURE) {
+        fail Error.InvalidSignature
+    }
+    if n < V2_HEADER_LEN {
+        return .Incomplete(V2_HEADER_LEN - n)
+    }
+    let ver_cmd: u8 = data[12]
+    let ver: u8 = ver_cmd >> 4u8
+    if ver != 0x02u8 {
+        fail Error.InvalidVersion(ver)
+    }
+    let cmd_raw: u8 = ver_cmd & 0x0Fu8
+    let command: Command = match cmd_raw {
+        0x00u8 => .Local,
+        0x01u8 => .Proxy,
+        other => fail Error.InvalidCommand(other),
+    }
+    let fam_proto: u8 = data[13]
+    let fam_raw: u8 = fam_proto >> 4u8
+    let proto_raw: u8 = fam_proto & 0x0Fu8
+    let family: AddressFamily = match fam_raw {
+        0x00u8 => .Unspec,
+        0x01u8 => .Inet,
+        0x02u8 => .Inet6,
+        0x03u8 => .Unix,
+        other => fail Error.InvalidAddressFamily(other),
+    }
+    let protocol: TransportProtocol = match proto_raw {
+        0x00u8 => .Unspec,
+        0x01u8 => .Stream,
+        0x02u8 => .Dgram,
+        other => fail Error.InvalidTransportProtocol(other),
+    }
+    if (family is .Unspec) != (protocol is .Unspec) {
+        fail Error.InvalidTransportProtocol(proto_raw)
+    }
+    let payload_len: u64 = std.bytes.load_u16_be(data, 14u64).to_u64()
+    let total_len: u64 = V2_HEADER_LEN + payload_len
+    if n < total_len {
+        return .Incomplete(total_len - n)
+    }
+    let addr_len: u64 = match family {
+        .Unspec => 0u64,
+        .Inet => 12u64,
+        .Inet6 => 36u64,
+        .Unix => 216u64,
+    }
+    if payload_len < addr_len {
+        fail Error.TruncatedAddress { expected: addr_len, actual: payload_len }
+    }
+    let address: ProxyAddress = match family {
+        .Unspec => .Unspec,
+        .Inet => {
+            let src_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([data[16], data[17], data[18], data[19]])
+            let dst_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([data[20], data[21], data[22], data[23]])
+            let src_port: u16 = std.bytes.load_u16_be(data, 24u64)
+            let dst_port: u16 = std.bytes.load_u16_be(data, 26u64)
+            .Ipv4 { src_ip, dst_ip, src_port, dst_port }
+        }
+        .Inet6 => {
+            let src_octs: [u8; 16] = [
+                data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+                data[24], data[25], data[26], data[27], data[28], data[29], data[30], data[31],
+            ]
+            let dst_octs: [u8; 16] = [
+                data[32], data[33], data[34], data[35], data[36], data[37], data[38], data[39],
+                data[40], data[41], data[42], data[43], data[44], data[45], data[46], data[47],
+            ]
+            let src_port: u16 = std.bytes.load_u16_be(data, 48u64)
+            let dst_port: u16 = std.bytes.load_u16_be(data, 50u64)
+            .Ipv6 {
+                src_ip: std.sys.Ipv6Addr.from_octets(src_octs),
+                dst_ip: std.sys.Ipv6Addr.from_octets(dst_octs),
+                src_port,
+                dst_port,
+            }
+        }
+        .Unix => {
+            let src_path: str = decode_unix_path(data[16u64..124u64])?
+            let dst_path: str = decode_unix_path(data[124u64..232u64])?
+            .Unix { src_path, dst_path }
+        }
+    }
+    let tlvs: Vec<Tlv> = []
+    let seen_crc: bool = false
+    let pos: u64 = V2_HEADER_LEN + addr_len
+    while pos < total_len {
+        if total_len - pos < 3u64 {
+            fail Error.InvalidTlv("truncated TLV header")
+        }
+        let kind: u8 = data[pos]
+        let vlen: u64 = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+        let vstart: u64 = pos + 3u64
+        if vlen > total_len - vstart {
+            fail Error.InvalidTlv("truncated TLV value")
+        }
+        let val: [u8] = data[vstart..(vstart + vlen)]
+        let tlv: Tlv = match kind {
+            0x01u8 => .Alpn(copy_bytes(val)),
+            0x02u8 => .Authority(decode_utf8_tlv(val, "PP2_TYPE_AUTHORITY is not valid UTF-8")?),
+            0x03u8 => {
+                if seen_crc {
+                    fail Error.InvalidTlv("duplicate PP2_TYPE_CRC32C TLV")
+                }
+                if vlen != 4u64 {
+                    fail Error.InvalidTlv("PP2_TYPE_CRC32C value must be exactly 4 bytes")
+                }
+                seen_crc = true
+                let wire_crc: u32 = std.bytes.load_u32_be(data, vstart)
+                verify_v2_crc32c(data[0u64..total_len], vstart, wire_crc)?
+                .Crc32c(wire_crc)
+            }
+            0x04u8 => .Noop(copy_bytes(val)),
+            0x05u8 => {
+                if vlen > MAX_UNIQUE_ID_LEN {
+                    fail Error.InvalidTlv("PP2_TYPE_UNIQUE_ID exceeds 128 bytes")
+                }
+                .UniqueId(copy_bytes(val))
+            }
+            0x20u8 => {
+                if vlen < 5u64 {
+                    fail Error.InvalidTlv("PP2_TYPE_SSL value must be at least 5 bytes")
+                }
+                let client: u8 = val[0]
+                let verify: u32 = std.bytes.load_u32_be(val, 1u64)
+                let sub_tlvs: Vec<SslSubTlv> = decode_ssl_sub_tlvs(val[5u64..vlen])?
+                .Ssl(SslInfo { client, verify, sub_tlvs })
+            }
+            0x30u8 => .Netns(decode_utf8_tlv(val, "PP2_TYPE_NETNS is not valid UTF-8")?),
+            other => .Custom { kind: other, value: copy_bytes(val) },
+        }
+        tlvs.push(tlv)
+        pos = vstart + vlen
+    }
+    .Complete(Header { version: .V2, command, family, protocol, address, tlvs }, total_len)
+}
+
+priv fn family_code(f: AddressFamily) -> u8 {
+    match f {
+        .Unspec => 0x00u8,
+        .Inet => 0x01u8,
+        .Inet6 => 0x02u8,
+        .Unix => 0x03u8,
+    }
+}
+
+priv fn protocol_code(p: TransportProtocol) -> u8 {
+    match p {
+        .Unspec => 0x00u8,
+        .Stream => 0x01u8,
+        .Dgram => 0x02u8,
+    }
+}
+
+priv fn validate_v2_family_address(header: Header) fails { Error } {
+    let ok: bool = match header.family {
+        .Unspec => header.address is .Unspec,
+        .Inet => header.address is .Ipv4 { .. },
+        .Inet6 => header.address is .Ipv6 { .. },
+        .Unix => header.address is .Unix { .. },
+    }
+    if !ok {
+        fail Error.InvalidHeader("Header.family does not match Header.address variant")
+    }
+    if (header.family is .Unspec) != (header.protocol is .Unspec) {
+        fail Error.InvalidHeader("Unspec family must be paired with Unspec transport protocol")
+    }
+}
+
+/// Encodes `header` as a PROXY Protocol v2 binary header. If a `Tlv.Crc32c` entry is present in
+/// `header.tlvs`, its 4-byte slot is automatically computed and populated with the Castagnoli
+/// CRC-32C checksum over the complete encoded v2 header.
+pub fn encode_v2(header: Header) -> Vec<u8> fails { Error } {
+    validate_v2_family_address(header)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_bytes(V2_SIGNATURE)
+    let cmd_byte: u8 = match header.command {
+        .Local => 0x20u8,
+        .Proxy => 0x21u8,
+    }
+    out.push_byte(cmd_byte)
+    let fam_proto: u8 = (family_code(header.family) << 4u8) | protocol_code(header.protocol)
+    out.push_byte(fam_proto)
+    // Reserve 2 bytes for payload length (patched after encoding address + TLVs).
+    out.push_u16_be(0u16)
+    match header.address {
+        .Unspec => (),
+        .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+            out.push_bytes(src_ip.octets())
+            out.push_bytes(dst_ip.octets())
+            out.push_u16_be(src_port)
+            out.push_u16_be(dst_port)
+        }
+        .Ipv6 { src_ip, dst_ip, src_port, dst_port } => {
+            out.push_bytes(src_ip.octets())
+            out.push_bytes(dst_ip.octets())
+            out.push_u16_be(src_port)
+            out.push_u16_be(dst_port)
+        }
+        .Unix { src_path, dst_path } => {
+            push_unix_path(mut out, src_path)?
+            push_unix_path(mut out, dst_path)?
+        }
+    }
+    let crc_offset: Option<u64> = .None
+    for tlv in header.tlvs {
+        match tlv {
+            .Alpn(bytes) => {
+                push_tlv_header(mut out, PP2_TYPE_ALPN, bytes.len())?
+                out.push_bytes(bytes.view_of())
+            }
+            .Authority(name) => {
+                push_tlv_header(mut out, PP2_TYPE_AUTHORITY, name.len())?
+                out.push_str(name)
+            }
+            .Crc32c(_) => {
+                if crc_offset is .Some(_) {
+                    fail Error.InvalidTlv("duplicate PP2_TYPE_CRC32C TLV")
+                }
+                push_tlv_header(mut out, PP2_TYPE_CRC32C, 4u64)?
+                crc_offset = .Some(out.len())
+                out.push_u32_be(0u32)
+            }
+            .Noop(pad) => {
+                push_tlv_header(mut out, PP2_TYPE_NOOP, pad.len())?
+                out.push_bytes(pad.view_of())
+            }
+            .UniqueId(uid) => {
+                if uid.len() > MAX_UNIQUE_ID_LEN {
+                    fail Error.InvalidTlv("PP2_TYPE_UNIQUE_ID exceeds 128 bytes")
+                }
+                push_tlv_header(mut out, PP2_TYPE_UNIQUE_ID, uid.len())?
+                out.push_bytes(uid.view_of())
+            }
+            .Ssl(info) => {
+                let ssl_bytes: Vec<u8> = encode_ssl_info(info)?
+                push_tlv_header(mut out, PP2_TYPE_SSL, ssl_bytes.len())?
+                out.push_bytes(ssl_bytes.view_of())
+            }
+            .Netns(ns) => {
+                push_tlv_header(mut out, PP2_TYPE_NETNS, ns.len())?
+                out.push_str(ns)
+            }
+            .Custom { kind, value } => {
+                if kind == PP2_TYPE_CRC32C {
+                    fail Error.InvalidTlv("use Tlv.Crc32c instead of Custom kind 0x03")
+                }
+                push_tlv_header(mut out, kind, value.len())?
+                out.push_bytes(value.view_of())
+            }
+        }
+    }
+    let payload_len: u64 = out.len() - V2_HEADER_LEN
+    if payload_len > 65535u64 {
+        fail Error.InvalidHeader("PROXY Protocol v2 payload exceeds 65535 bytes")
+    }
+    let len_slot: [u8] = out.slice_mut(14u64, 16u64)
+    std.bytes.store_u16_be_slice(mut len_slot, 0u64, payload_len.to_u16())
+    if crc_offset is .Some(off) {
+        let checksum: u32 = std.hash.crc32c(out.view_of())
+        let crc_slot: [u8] = out.slice_mut(off, off + 4u64)
+        std.bytes.store_u32_be_slice(mut crc_slot, 0u64, checksum)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `header` as PROXY Protocol v2, automatically appending a `PP2_TYPE_CRC32C` TLV if one
+/// is not already present and filling it with the computed Castagnoli CRC-32C checksum.
+pub fn encode_v2_with_crc32c(header: Header) -> Vec<u8> fails { Error } {
+    let has_crc: bool = header.crc32c_value() is .Some(_)
+    if has_crc {
+        return encode_v2(header)?
+    }
+    let tlvs: Vec<Tlv> = header.tlvs.clone()
+    tlvs.push(.Crc32c(0u32))
+    let with_crc: Header = Header {
+        version: .V2,
+        command: header.command,
+        family: header.family,
+        protocol: header.protocol,
+        address: header.address.clone(),
+        tlvs,
+    }
+    encode_v2(with_crc)?
+}
+
+/// Encodes `header` using its declared [[Header.version]] (`V1` or `V2`).
+pub fn encode(header: Header) -> Vec<u8> fails { Error } {
+    match header.version {
+        .V1 => encode_v1(header)?,
+        .V2 => encode_v2(header)?,
+    }
+}
+
+/// Incrementally auto-detects and decodes either a PROXY Protocol v1 or v2 header from `data`.
+pub fn decode(data: [u8]) -> socks.DecodeStatus<Header> fails { Error } {
+    match detect_version(data)? {
+        .Incomplete(need) => .Incomplete(need),
+        .Complete(.V1, _) => decode_v1(data)?,
+        .Complete(.V2, _) => decode_v2(data)?,
+    }
+}

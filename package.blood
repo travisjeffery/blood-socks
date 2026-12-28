@@ -1,0 +1,12 @@
+/// `socks`: pure Sans-I/O SOCKS5 (RFC 1928 / RFC 1929), HAProxy PROXY Protocol v1/v2, and
+/// HTTP CONNECT wire codec and handshake state machine library (`caps: []`).
+Package {
+    name: "socks"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
